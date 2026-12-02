@@ -1,0 +1,131 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-body);
+    -webkit-tap-highlight-color: transparent;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .font-mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Optical compensation for dark mode legibility at night */
+  .dark body {
+    letter-spacing: 0.008em;
+  }
+
+  /* Prevent accidental double-tap zoom on +/- controls in Chrome Mobile */
+  button, [role="button"] {
+    touch-action: manipulation;
+  }
+}
+
+/* Compact mobile-only device-adaptive fluid typography */
+.text-fluid-title {
+  font-size: clamp(0.92rem, 3.6vw, 1.1rem);
+  line-height: 1.2;
+}
+
+.text-fluid-heading {
+  font-size: clamp(0.8rem, 3vw, 0.92rem);
+  line-height: 1.22;
+}
+
+.text-fluid-count {
+  font-size: clamp(0.92rem, 3.8vw, 1.1rem);
+  line-height: 1;
+}
+
+.text-fluid-item {
+  font-size: clamp(0.79rem, 3.1vw, 0.9rem);
+  line-height: 1.24;
+}
+
+/* Safe area padding for Chrome Mobile Android/iOS */
+.pb-safe {
+  padding-bottom: max(0.3rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+/* Hide scrollbars on horizontal strips while keeping smooth touch swipe */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Colourful Chrome Mobile Print-to-PDF Final Report styling */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    color-adjust: exact !important;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    font-size: 9.5pt !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-shell {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .print-card {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border: 1px solid #cbd5e1 !important;
+    box-shadow: none !important;
+    break-inside: avoid;
+  }
+
+  .print-break-inside-avoid {
+    break-inside: avoid;
+  }
+
+  table {
+    border-collapse: collapse !important;
+    width: 100% !important;
+  }
+
+  th, td {
+    border: 1px solid #cbd5e1 !important;
+    padding: 4px 6px !important;
+  }
+}

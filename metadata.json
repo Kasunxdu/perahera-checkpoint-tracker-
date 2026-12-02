@@ -1,0 +1,6 @@
+{
+  "name": "Perahera Checkpoint Tracker",
+  "description": "Mobile-first real-time nighttime checkpoint tracking application for Buddhist temple processions (Perahera) across 8 checkpoints and 4 volunteer teams.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,784 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ActivityLogEntry,
+  AdminConfig,
+  AuthSession,
+  CheckpointNumber,
+  PeraheraState,
+  ProcessionItem,
+  SubmittedItemRecord,
+  SyncStatus,
+  TeamRecord,
+  createEmptyCheckpoints,
+  createInitialPeraheraState,
+  describeVariance,
+  getNumberedProcessionItems,
+} from '../types';
+import {
+  persistAtomicUpdate,
+  persistFullPeraheraState,
+  subscribeOfflineQueueCount,
+  subscribeToPeraheraState,
+} from '../firebase';
+
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function usePeraheraStore() {
+  const [state, setState] = useState<PeraheraState>(() => createInitialPeraheraState());
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('local-preview');
+  const [pendingQueueCount, setPendingQueueCount] = useState<number>(0);
+  const [isLoaded, setIsLoaded] = useState(false);
+
+  const stateRef = useRef<PeraheraState>(state);
+  stateRef.current = state;
+
+  useEffect(() => {
+    const unsubState = subscribeToPeraheraState(
+      (nextState) => {
+        setState(nextState);
+        setIsLoaded(true);
+      },
+      (nextStatus) => {
+        setSyncStatus(nextStatus);
+      }
+    );
+    const unsubQueue = subscribeOfflineQueueCount((count) => {
+      setPendingQueueCount(count);
+    });
+    return () => {
+      unsubState();
+      unsubQueue();
+    };
+  }, []);
+
+  /** Record Team Login + Manual Location Confirmation immediately in RTDB */
+  const recordTeamLoginAndLocations = useCallback(
+    async (params: {
+      teamId: string;
+      teamName: string;
+      activeCheckpoint: CheckpointNumber;
+      locations: { checkpoint: CheckpointNumber; location: string }[];
+    }) => {
+      const current = stateRef.current;
+      const now = new Date().toISOString();
+      const nextCheckpoints = { ...current.checkpoints };
+      const atomicUpdates: Record<string, unknown> = {};
+
+      for (const locEntry of params.locations) {
+        const cleanLoc = locEntry.location.trim();
+        if (!cleanLoc) continue;
+        const key = String(locEntry.checkpoint);
+        const existing = nextCheckpoints[key];
+        if (!existing) continue;
+
+        nextCheckpoints[key] = {
+          ...existing,
+          location: cleanLoc,
+          locationSource: 'manual',
+          locationConfirmedBy: params.teamName,
+          locationConfirmedAt: now,
+        };
+        atomicUpdates[`checkpoints/${key}/location`] = cleanLoc;
+        atomicUpdates[`checkpoints/${key}/locationSource`] = 'manual';
+        atomicUpdates[`checkpoints/${key}/locationConfirmedBy`] = params.teamName;
+        atomicUpdates[`checkpoints/${key}/locationConfirmedAt`] = now;
+      }
+
+      const activeLoc =
+        params.locations.find((l) => l.checkpoint === params.activeCheckpoint)?.location.trim() ||
+        nextCheckpoints[String(params.activeCheckpoint)]?.location ||
+        `CP ${params.activeCheckpoint}`;
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'TEAM_LOGIN',
+        actorRole: 'team',
+        actorName: params.teamName,
+        actorTeamId: params.teamId,
+        checkpoint: params.activeCheckpoint,
+        location: activeLoc,
+        summary: `${params.teamName} logged in and confirmed CP ${params.activeCheckpoint} location: "${activeLoc}".`,
+      };
+
+      const nextState: PeraheraState = {
+        ...current,
+        checkpoints: nextCheckpoints,
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(nextState);
+      await persistAtomicUpdate({
+        atomicUpdates,
+        logEntry,
+        fallbackFullState: nextState,
+      });
+    },
+    []
+  );
+
+  /** Manual location confirmation when switching to another assigned checkpoint */
+  const confirmCheckpointLocation = useCallback(
+    async (checkpoint: CheckpointNumber, rawLocation: string, session: AuthSession) => {
+      const current = stateRef.current;
+      const location = rawLocation.trim();
+      if (!location) return;
+      const key = String(checkpoint);
+      const existing = current.checkpoints[key];
+      if (!existing) return;
+
+      const now = new Date().toISOString();
+      const actorName = session.role === 'admin' ? `Admin (${session.username})` : session.teamName;
+      const actorTeamId = session.role === 'admin' ? 'admin' : session.teamId;
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'LOCATION_CONFIRMED',
+        actorRole: session.role,
+        actorName,
+        actorTeamId,
+        checkpoint,
+        location,
+        summary: `CP ${checkpoint} location confirmed as "${location}" by ${actorName}.`,
+      };
+
+      const nextState: PeraheraState = {
+        ...current,
+        checkpoints: {
+          ...current.checkpoints,
+          [key]: {
+            ...existing,
+            location,
+            locationSource: 'manual',
+            locationConfirmedBy: actorName,
+            locationConfirmedAt: now,
+          },
+        },
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(nextState);
+      await persistAtomicUpdate({
+        atomicUpdates: {
+          [`checkpoints/${key}/location`]: location,
+          [`checkpoints/${key}/locationSource`]: 'manual',
+          [`checkpoints/${key}/locationConfirmedBy`]: actorName,
+          [`checkpoints/${key}/locationConfirmedAt`]: now,
+        },
+        logEntry,
+        fallbackFullState: nextState,
+      });
+    },
+    []
+  );
+
+  /** Save CP 0 draft procession items before CP 0 is locked */
+  const saveCp0Draft = useCallback(async (eventTitle: string, items: ProcessionItem[]) => {
+    const current = stateRef.current;
+    if (current.cp0Locked) return;
+
+    const next: PeraheraState = {
+      ...current,
+      eventTitle: eventTitle.trim() || 'Annual Maha Perahera',
+      items,
+    };
+    setState(next);
+    await persistFullPeraheraState(next);
+  }, []);
+
+  /** Lock Checkpoint 0 (Initial Baseline) — fixed Perahera Pelagasma order */
+  const lockCheckpoint0 = useCallback(
+    async (eventTitle: string, items: ProcessionItem[], session: AuthSession) => {
+      const current = stateRef.current;
+      const now = new Date().toISOString();
+      const numbered = getNumberedProcessionItems(items);
+      if (numbered.length === 0) return;
+
+      const totalBaseline = numbered.reduce((sum, i) => sum + i.startCount, 0);
+      const actorName = session.role === 'admin' ? `Admin (${session.username})` : session.teamName;
+      const actorTeamId = session.role === 'admin' ? 'admin' : session.teamId;
+      const cp0Loc = current.checkpoints['0']?.location || 'Temple Departure (CP 0)';
+
+      const cp0Submitted: Record<string, SubmittedItemRecord> = {};
+      const cp0Counts: Record<string, number> = {};
+      for (const item of numbered) {
+        cp0Submitted[item.id] = {
+          count: item.startCount,
+          submittedBy: actorName,
+          submittedTeamId: actorTeamId,
+          submittedAt: now,
+          location: cp0Loc,
+        };
+        cp0Counts[item.id] = item.startCount;
+      }
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'CP0_LOCKED',
+        actorRole: session.role,
+        actorName,
+        actorTeamId,
+        checkpoint: 0,
+        location: cp0Loc,
+        newValue: totalBaseline,
+        summary: `Checkpoint 0 baseline locked by ${actorName} (${numbered.length} units, total starting count: ${totalBaseline}).`,
+      };
+
+      const nextCheckpoints = {
+        ...current.checkpoints,
+        '0': {
+          ...current.checkpoints['0'],
+          location: cp0Loc,
+          submittedItems: cp0Submitted,
+          counts: cp0Counts,
+          lastUpdatedBy: actorName,
+          lastUpdatedTeamId: actorTeamId,
+          lastUpdatedAt: now,
+          isFinalized: true,
+          finalizedBy: actorName,
+          finalizedAt: now,
+        },
+      };
+
+      const next: PeraheraState = {
+        ...current,
+        eventTitle: eventTitle.trim() || 'Annual Maha Perahera',
+        cp0Locked: true,
+        cp0LockedAt: now,
+        cp0LockedBy: actorName,
+        items: numbered.map(({ seqNumber: _seq, ...rest }) => rest),
+        checkpoints: nextCheckpoints,
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(next);
+      await persistFullPeraheraState(next);
+    },
+    []
+  );
+
+  /** Stage 1 Lock: Submit & Confirm a single item at CP 1–9 (locked permanently for teams) */
+  const submitAndLockItem = useCallback(
+    async (
+      checkpoint: CheckpointNumber,
+      itemId: string,
+      rawValue: number,
+      session: AuthSession
+    ) => {
+      if (checkpoint === 0) return;
+      const current = stateRef.current;
+      if (!current.cp0Locked) return;
+
+      const key = String(checkpoint);
+      const existingCp = current.checkpoints[key];
+      if (!existingCp || existingCp.isFinalized) return;
+
+      // Teams can never overwrite an already-confirmed item
+      if (existingCp.submittedItems?.[itemId]) return;
+
+      const clampedValue = Math.max(0, Math.min(9999, Math.floor(rawValue)));
+      const numbered = getNumberedProcessionItems(current.items);
+      const item = numbered.find((i) => i.id === itemId);
+      if (!item) return;
+
+      const baseline = item.startCount;
+      const variance = clampedValue - baseline;
+      const now = new Date().toISOString();
+      const actorName = session.role === 'admin' ? `Admin (${session.username})` : session.teamName;
+      const actorTeamId = session.role === 'admin' ? 'admin' : session.teamId;
+      const loc = existingCp.location || `Checkpoint ${checkpoint}`;
+
+      const record: SubmittedItemRecord = {
+        count: clampedValue,
+        submittedBy: actorName,
+        submittedTeamId: actorTeamId,
+        submittedAt: now,
+        location: loc,
+      };
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'ITEM_SUBMITTED',
+        actorRole: session.role,
+        actorName,
+        actorTeamId,
+        checkpoint,
+        location: loc,
+        itemId: item.id,
+        itemSeqNumber: item.seqNumber,
+        itemName: item.name,
+        sectionId: item.sectionId,
+        previousValue: null,
+        newValue: clampedValue,
+        referenceValue: baseline,
+        variance,
+        summary: `CP ${checkpoint} (${loc}) · #${item.seqNumber} ${item.name}: Submitted ${clampedValue} vs CP 0 (${baseline}) — ${describeVariance(variance)}`,
+      };
+
+      const nextState: PeraheraState = {
+        ...current,
+        checkpoints: {
+          ...current.checkpoints,
+          [key]: {
+            ...existingCp,
+            submittedItems: {
+              ...existingCp.submittedItems,
+              [itemId]: record,
+            },
+            counts: {
+              ...existingCp.counts,
+              [itemId]: clampedValue,
+            },
+            lastUpdatedBy: actorName,
+            lastUpdatedTeamId: actorTeamId,
+            lastUpdatedAt: now,
+          },
+        },
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(nextState);
+      await persistAtomicUpdate({
+        atomicUpdates: {
+          [`checkpoints/${key}/submittedItems/${itemId}`]: record,
+          [`checkpoints/${key}/counts/${itemId}`]: clampedValue,
+          [`checkpoints/${key}/lastUpdatedBy`]: actorName,
+          [`checkpoints/${key}/lastUpdatedTeamId`]: actorTeamId,
+          [`checkpoints/${key}/lastUpdatedAt`]: now,
+        },
+        logEntry,
+        fallbackFullState: nextState,
+      });
+    },
+    []
+  );
+
+  /** Stage 2 Lock: Finally Confirm an entire checkpoint (CP 9 finalization unlocks PDF export) */
+  const finalizeCheckpoint = useCallback(
+    async (checkpoint: CheckpointNumber, session: AuthSession) => {
+      if (checkpoint === 0) return;
+      const current = stateRef.current;
+      if (!current.cp0Locked) return;
+
+      const key = String(checkpoint);
+      const existingCp = current.checkpoints[key];
+      if (!existingCp || existingCp.isFinalized) return;
+
+      const now = new Date().toISOString();
+      const actorName = session.role === 'admin' ? `Admin (${session.username})` : session.teamName;
+      const actorTeamId = session.role === 'admin' ? 'admin' : session.teamId;
+      const loc = existingCp.location || `Checkpoint ${checkpoint}`;
+      const submittedCount = Object.keys(existingCp.submittedItems || {}).length;
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'CHECKPOINT_FINALIZED',
+        actorRole: session.role,
+        actorName,
+        actorTeamId,
+        checkpoint,
+        location: loc,
+        summary: `Checkpoint ${checkpoint} (${loc}) FINALLY CONFIRMED & LOCKED by ${actorName} (${submittedCount}/${current.items.length} units).${
+          checkpoint === 9 ? ' Final Report PDF Export is now UNLOCKED.' : ''
+        }`,
+      };
+
+      const nextState: PeraheraState = {
+        ...current,
+        checkpoints: {
+          ...current.checkpoints,
+          [key]: {
+            ...existingCp,
+            isFinalized: true,
+            finalizedBy: actorName,
+            finalizedAt: now,
+          },
+        },
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(nextState);
+      await persistAtomicUpdate({
+        atomicUpdates: {
+          [`checkpoints/${key}/isFinalized`]: true,
+          [`checkpoints/${key}/finalizedBy`]: actorName,
+          [`checkpoints/${key}/finalizedAt`]: now,
+        },
+        logEntry,
+        fallbackFullState: nextState,
+      });
+    },
+    []
+  );
+
+  /** SECRET ADMIN ONLY: Edit/Fix/Override ANY locked item (at CP 0 or CP 1–9) with audit trail */
+  const adminOverrideItemCount = useCallback(
+    async (params: {
+      checkpoint: CheckpointNumber;
+      itemId: string;
+      newValue: number;
+      note: string;
+      adminUsername: string;
+    }) => {
+      const current = stateRef.current;
+      const clampedValue = Math.max(0, Math.min(9999, Math.floor(params.newValue)));
+      const numbered = getNumberedProcessionItems(current.items);
+      const item = numbered.find((i) => i.id === params.itemId);
+      if (!item) return;
+
+      const now = new Date().toISOString();
+      const actorName = `Admin (${params.adminUsername})`;
+      const cleanNote = params.note.trim() || 'Admin correction override';
+
+      // Overriding CP 0 baseline count updates item.startCount globally
+      if (params.checkpoint === 0) {
+        const prevVal = item.startCount;
+        const updatedItems = current.items.map((i) =>
+          i.id === item.id ? { ...i, startCount: clampedValue } : i
+        );
+        const cp0Loc = current.checkpoints['0']?.location || 'Temple Departure (CP 0)';
+        const updatedRecord: SubmittedItemRecord = {
+          count: clampedValue,
+          submittedBy: actorName,
+          submittedTeamId: 'admin',
+          submittedAt: now,
+          location: cp0Loc,
+          overriddenByAdmin: true,
+          overrideNote: cleanNote,
+          overriddenAt: now,
+        };
+
+        const logEntry: ActivityLogEntry = {
+          id: makeId('log'),
+          timestamp: now,
+          actionType: 'ADMIN_OVERRIDE_ITEM',
+          actorRole: 'admin',
+          actorName,
+          actorTeamId: 'admin',
+          checkpoint: 0,
+          location: cp0Loc,
+          itemId: item.id,
+          itemSeqNumber: item.seqNumber,
+          itemName: item.name,
+          sectionId: item.sectionId,
+          previousValue: prevVal,
+          newValue: clampedValue,
+          referenceValue: clampedValue,
+          variance: 0,
+          note: cleanNote,
+          summary: `ADMIN OVERRIDE · CP 0 #${item.seqNumber} ${item.name}: Baseline changed ${prevVal} → ${clampedValue} (${cleanNote})`,
+        };
+
+        const nextState: PeraheraState = {
+          ...current,
+          items: updatedItems,
+          checkpoints: {
+            ...current.checkpoints,
+            '0': {
+              ...current.checkpoints['0'],
+              submittedItems: {
+                ...current.checkpoints['0'].submittedItems,
+                [item.id]: updatedRecord,
+              },
+              counts: {
+                ...current.checkpoints['0'].counts,
+                [item.id]: clampedValue,
+              },
+              lastUpdatedBy: actorName,
+              lastUpdatedTeamId: 'admin',
+              lastUpdatedAt: now,
+            },
+          },
+          activityLog: [...current.activityLog, logEntry],
+        };
+
+        setState(nextState);
+        await persistFullPeraheraState(nextState);
+        return;
+      }
+
+      // Overriding locked item at CP 1–9
+      const key = String(params.checkpoint);
+      const existingCp = current.checkpoints[key];
+      if (!existingCp) return;
+
+      const prevRecord = existingCp.submittedItems?.[item.id];
+      const prevVal = prevRecord ? prevRecord.count : null;
+      const variance = clampedValue - item.startCount;
+      const loc = existingCp.location || `Checkpoint ${params.checkpoint}`;
+
+      const updatedRecord: SubmittedItemRecord = {
+        count: clampedValue,
+        submittedBy: actorName,
+        submittedTeamId: 'admin',
+        submittedAt: prevRecord?.submittedAt || now,
+        location: loc,
+        overriddenByAdmin: true,
+        overrideNote: cleanNote,
+        overriddenAt: now,
+      };
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'ADMIN_OVERRIDE_ITEM',
+        actorRole: 'admin',
+        actorName,
+        actorTeamId: 'admin',
+        checkpoint: params.checkpoint,
+        location: loc,
+        itemId: item.id,
+        itemSeqNumber: item.seqNumber,
+        itemName: item.name,
+        sectionId: item.sectionId,
+        previousValue: prevVal,
+        newValue: clampedValue,
+        referenceValue: item.startCount,
+        variance,
+        note: cleanNote,
+        summary: `ADMIN OVERRIDE · CP ${params.checkpoint} (${loc}) · #${item.seqNumber} ${
+          item.name
+        }: ${prevVal === null ? 'Pending' : prevVal} → ${clampedValue} (${describeVariance(
+          variance
+        )}) · Reason: ${cleanNote}`,
+      };
+
+      const nextState: PeraheraState = {
+        ...current,
+        checkpoints: {
+          ...current.checkpoints,
+          [key]: {
+            ...existingCp,
+            submittedItems: {
+              ...existingCp.submittedItems,
+              [item.id]: updatedRecord,
+            },
+            counts: {
+              ...existingCp.counts,
+              [item.id]: clampedValue,
+            },
+            lastUpdatedBy: actorName,
+            lastUpdatedTeamId: 'admin',
+            lastUpdatedAt: now,
+          },
+        },
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(nextState);
+      await persistAtomicUpdate({
+        atomicUpdates: {
+          [`checkpoints/${key}/submittedItems/${item.id}`]: updatedRecord,
+          [`checkpoints/${key}/counts/${item.id}`]: clampedValue,
+          [`checkpoints/${key}/lastUpdatedBy`]: actorName,
+          [`checkpoints/${key}/lastUpdatedTeamId`]: 'admin',
+          [`checkpoints/${key}/lastUpdatedAt`]: now,
+        },
+        logEntry,
+        fallbackFullState: nextState,
+      });
+    },
+    []
+  );
+
+  /** SECRET ADMIN ONLY: Unlock a finalized checkpoint (or unlock CP 0) with audit trail */
+  const adminUnlockCheckpoint = useCallback(
+    async (checkpoint: CheckpointNumber, reason: string, adminUsername: string) => {
+      const current = stateRef.current;
+      const key = String(checkpoint);
+      const existingCp = current.checkpoints[key];
+      if (!existingCp) return;
+
+      const now = new Date().toISOString();
+      const actorName = `Admin (${adminUsername})`;
+      const cleanReason = reason.trim() || 'Admin unlocked checkpoint for correction';
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'ADMIN_UNLOCK_CHECKPOINT',
+        actorRole: 'admin',
+        actorName,
+        actorTeamId: 'admin',
+        checkpoint,
+        location: existingCp.location || `Checkpoint ${checkpoint}`,
+        note: cleanReason,
+        summary: `ADMIN UNLOCK · Checkpoint ${checkpoint} unlocked by ${actorName}. Reason: ${cleanReason}`,
+      };
+
+      if (checkpoint === 0) {
+        const nextState: PeraheraState = {
+          ...current,
+          cp0Locked: false,
+          checkpoints: {
+            ...current.checkpoints,
+            '0': {
+              ...existingCp,
+              isFinalized: false,
+              finalizedBy: null,
+              finalizedAt: null,
+            },
+          },
+          activityLog: [...current.activityLog, logEntry],
+        };
+        setState(nextState);
+        await persistFullPeraheraState(nextState);
+        return;
+      }
+
+      const nextState: PeraheraState = {
+        ...current,
+        checkpoints: {
+          ...current.checkpoints,
+          [key]: {
+            ...existingCp,
+            isFinalized: false,
+            finalizedBy: null,
+            finalizedAt: null,
+          },
+        },
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(nextState);
+      await persistAtomicUpdate({
+        atomicUpdates: {
+          [`checkpoints/${key}/isFinalized`]: false,
+          [`checkpoints/${key}/finalizedBy`]: null,
+          [`checkpoints/${key}/finalizedAt`]: null,
+        },
+        logEntry,
+        fallbackFullState: nextState,
+      });
+    },
+    []
+  );
+
+  /** SECRET ADMIN ONLY: Save dynamic teams (names, PINs, and custom/random CP 0–9 assignments) */
+  const adminSaveTeams = useCallback(
+    async (
+      nextTeams: TeamRecord[],
+      adminUsername: string,
+      actionType: 'ADMIN_TEAM_UPDATE' | 'ADMIN_CP_REASSIGN' = 'ADMIN_TEAM_UPDATE',
+      detailSummary?: string
+    ) => {
+      const current = stateRef.current;
+      const now = new Date().toISOString();
+      const actorName = `Admin (${adminUsername})`;
+
+      const assignmentSnapshot = nextTeams
+        .map(
+          (t) =>
+            `${t.teamName}: [${
+              t.assignedCheckpoints.length > 0
+                ? t.assignedCheckpoints.map((c) => `CP${c}`).join(', ')
+                : 'None'
+            }]`
+        )
+        .join(' · ');
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType,
+        actorRole: 'admin',
+        actorName,
+        actorTeamId: 'admin',
+        checkpoint: null,
+        summary:
+          detailSummary ||
+          `Admin updated ${nextTeams.length} teams & checkpoint assignments (${assignmentSnapshot}).`,
+      };
+
+      const nextState: PeraheraState = {
+        ...current,
+        teams: nextTeams,
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(nextState);
+      await persistFullPeraheraState(nextState);
+    },
+    []
+  );
+
+  /** SECRET ADMIN ONLY: Update single Secret Admin username & password */
+  const adminUpdateConfig = useCallback(async (nextConfig: AdminConfig) => {
+    const current = stateRef.current;
+    const cleanUser = nextConfig.username.trim();
+    const now = new Date().toISOString();
+
+    const logEntry: ActivityLogEntry = {
+      id: makeId('log'),
+      timestamp: now,
+      actionType: 'ADMIN_TEAM_UPDATE',
+      actorRole: 'admin',
+      actorName: `Admin (${cleanUser})`,
+      actorTeamId: 'admin',
+      checkpoint: null,
+      summary: `Admin updated Secret Admin login credentials (ID: ${cleanUser}).`,
+    };
+
+    const nextState: PeraheraState = {
+      ...current,
+      adminConfig: {
+        username: cleanUser,
+        password: nextConfig.password,
+      },
+      activityLog: [...current.activityLog, logEntry],
+    };
+    setState(nextState);
+    await persistFullPeraheraState(nextState);
+  }, []);
+
+  /** SECRET ADMIN ONLY: Clear / Reset entire event data while keeping Team setup intact */
+  const adminResetEntireEvent = useCallback(async (adminUsername: string) => {
+    const current = stateRef.current;
+    const now = new Date().toISOString();
+    const actorName = `Admin (${adminUsername})`;
+
+    const fresh = createInitialPeraheraState();
+    fresh.adminConfig = current.adminConfig;
+    fresh.teams = current.teams;
+    fresh.checkpoints = createEmptyCheckpoints();
+    fresh.activityLog = [
+      {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'ADMIN_EVENT_RESET',
+        actorRole: 'admin',
+        actorName,
+        actorTeamId: 'admin',
+        checkpoint: null,
+        summary: `ADMIN RESET · Entire event cleared by ${actorName} for a fresh Perahera (Team names, PINs & assignments preserved).`,
+      },
+    ];
+
+    setState(fresh);
+    await persistFullPeraheraState(fresh);
+  }, []);
+
+  return {
+    state,
+    syncStatus,
+    pendingQueueCount,
+    isLoaded,
+    recordTeamLoginAndLocations,
+    confirmCheckpointLocation,
+    saveCp0Draft,
+    lockCheckpoint0,
+    submitAndLockItem,
+    finalizeCheckpoint,
+    adminOverrideItemCount,
+    adminUnlockCheckpoint,
+    adminSaveTeams,
+    adminUpdateConfig,
+    adminResetEntireEvent,
+  };
+}
