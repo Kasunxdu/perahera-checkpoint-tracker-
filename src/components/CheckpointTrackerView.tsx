@@ -36,8 +36,44 @@ import {
   getAssignedTeamsForCheckpoint,
   getCheckpointLabel,
   getNumberedProcessionItems,
+  isCheckpointLocationLocked,
   isTeamAssignedToCheckpoint,
 } from '../types';
+
+const CP_DRAFTS_STORAGE_KEY = 'perahera_cp_drafts_v3';
+const CP0_INPUTS_STORAGE_KEY = 'perahera_cp0_inputs_v3';
+
+function loadSavedDraftCounts(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(CP_DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadSavedCp0Inputs(): {
+  names: Record<SectionId, string>;
+  counts: Record<SectionId, number>;
+} {
+  const fallback = {
+    names: { dhathu: '', vishnu: '', vibhishana: '', katharagama: '' },
+    counts: { dhathu: 1, vishnu: 1, vibhishana: 1, katharagama: 1 },
+  };
+  try {
+    const raw = localStorage.getItem(CP0_INPUTS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return {
+      names: { ...fallback.names, ...(parsed?.names || {}) },
+      counts: { ...fallback.counts, ...(parsed?.counts || {}) },
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 type FilterMode = 'all' | 'pending' | 'mismatches' | 'submitted';
 
@@ -81,25 +117,41 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
 }) => {
   const isAdmin = session.role === 'admin';
   const [filter, setFilter] = useState<FilterMode>('all');
-  const [draftCounts, setDraftCounts] = useState<Record<string, number>>({});
+  const [draftCounts, setDraftCounts] = useState<Record<string, number>>(loadSavedDraftCounts);
+  const [savingItemIds, setSavingItemIds] = useState<Record<string, boolean>>({});
 
   // CP 0 setup state (before CP 0 is locked)
   const [eventTitleDraft, setEventTitleDraft] = useState(state.eventTitle);
   const [cp0DraftItems, setCp0DraftItems] = useState<ProcessionItem[]>(state.items);
-  const [newUnitNames, setNewUnitNames] = useState<Record<SectionId, string>>({
-    dhathu: '',
-    vishnu: '',
-    vibhishana: '',
-    katharagama: '',
-  });
-  const [newUnitCounts, setNewUnitCounts] = useState<Record<SectionId, number>>({
-    dhathu: 1,
-    vishnu: 1,
-    vibhishana: 1,
-    katharagama: 1,
-  });
+  const initialCp0Inputs = useMemo(() => loadSavedCp0Inputs(), []);
+  const [newUnitNames, setNewUnitNames] = useState<Record<SectionId, string>>(
+    initialCp0Inputs.names
+  );
+  const [newUnitCounts, setNewUnitCounts] = useState<Record<SectionId, number>>(
+    initialCp0Inputs.counts
+  );
   const [showLockCp0Modal, setShowLockCp0Modal] = useState(false);
   const [isLockingCp0, setIsLockingCp0] = useState(false);
+
+  // Persist local unsubmitted drafts to localStorage so phone sleep / refresh never loses edits
+  useEffect(() => {
+    try {
+      localStorage.setItem(CP_DRAFTS_STORAGE_KEY, JSON.stringify(draftCounts));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [draftCounts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        CP0_INPUTS_STORAGE_KEY,
+        JSON.stringify({ names: newUnitNames, counts: newUnitCounts })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [newUnitNames, newUnitCounts]);
 
   // Sync CP 0 drafts from remote updates while unlocked
   useEffect(() => {
@@ -113,14 +165,7 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
     inputValue: string;
   } | null>(null);
 
-  // Stage 1: Per-item Submit Confirm Guard modal
-  const [confirmSubmitTarget, setConfirmSubmitTarget] = useState<{
-    item: NumberedProcessionItem;
-    count: number;
-  } | null>(null);
-  const [isSubmittingItem, setIsSubmittingItem] = useState(false);
-
-  // Stage 2: Final Checkpoint Confirm Guard modal
+  // Final Checkpoint Confirm Guard modal (locks the entire checkpoint permanently for teams)
   const [showFinalizeModal, setShowFinalizeModal] = useState(false);
   const [isFinalizing, setIsFinalizing] = useState(false);
 
@@ -137,9 +182,15 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
   const [unlockReason, setUnlockReason] = useState('');
   const [isUnlockingCp, setIsUnlockingCp] = useState(false);
 
-  // Inline manual location confirmation
+  // Inline manual location confirmation (one-time lock for teams; Admin can edit anytime)
   const [locInput, setLocInput] = useState('');
+  const [isAdminEditingLoc, setIsAdminEditingLoc] = useState(false);
   const [isSavingLoc, setIsSavingLoc] = useState(false);
+
+  useEffect(() => {
+    setIsAdminEditingLoc(false);
+    setLocInput('');
+  }, [activeCheckpoint]);
 
   const numberedItems = useMemo(
     () => getNumberedProcessionItems(state.cp0Locked ? state.items : cp0DraftItems),
@@ -158,6 +209,7 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
 
   const cpData = state.checkpoints[String(activeCheckpoint)];
   const isCheckpointFinalized = Boolean(cpData?.isFinalized);
+  const isLocationLocked = isCheckpointLocationLocked(cpData);
   const hasLocation = Boolean(cpData?.location && cpData.location.trim().length > 0);
   const canEditRouteCp =
     activeCheckpoint > 0 &&
@@ -171,6 +223,8 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
   const getEditableCount = (item: NumberedProcessionItem): number => {
     const key = getDraftKey(activeCheckpoint, item.id);
     if (typeof draftCounts[key] === 'number') return draftCounts[key];
+    const saved = cpData?.submittedItems?.[item.id];
+    if (saved && typeof saved.count === 'number') return saved.count;
     return item.startCount;
   };
 
@@ -320,19 +374,26 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
     try {
       await onConfirmLocation(activeCheckpoint, trimmed);
       setLocInput('');
+      setIsAdminEditingLoc(false);
     } finally {
       setIsSavingLoc(false);
     }
   };
 
-  const handleConfirmItemSubmission = async () => {
-    if (!confirmSubmitTarget) return;
-    setIsSubmittingItem(true);
+  /** Immediately save/update an item count to Firebase RTDB (remains editable until Final Checkpoint Confirm) */
+  const handleInstantSubmitItem = async (itemId: string, count: number) => {
+    const draftKey = getDraftKey(activeCheckpoint, itemId);
+    setSavingItemIds((prev) => ({ ...prev, [itemId]: true }));
     try {
-      await onSubmitItem(activeCheckpoint, confirmSubmitTarget.item.id, confirmSubmitTarget.count);
-      setConfirmSubmitTarget(null);
+      await onSubmitItem(activeCheckpoint, itemId, count);
+      setDraftCounts((prev) => {
+        if (!(draftKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[draftKey];
+        return next;
+      });
     } finally {
-      setIsSubmittingItem(false);
+      setSavingItemIds((prev) => ({ ...prev, [itemId]: false }));
     }
   };
 
@@ -462,6 +523,22 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
                 <span className="truncate max-w-[165px]">
                   {cpData?.location || 'Location not set'}
                 </span>
+                {isLocationLocked && (
+                  <Lock className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400 shrink-0 ml-0.5" />
+                )}
+                {isAdmin && isLocationLocked && !isAdminEditingLoc && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocInput(cpData?.location || '');
+                      setIsAdminEditingLoc(true);
+                    }}
+                    aria-label="Admin edit location"
+                    className="ml-1 p-0.5 rounded text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 cursor-pointer"
+                  >
+                    <Pencil className="w-2.5 h-2.5" />
+                  </button>
+                )}
               </span>
               <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-0.5">
@@ -501,32 +578,45 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
           </div>
         </div>
 
-        {/* Inline Manual Location Entry when assigned team or Admin hasn't set location yet */}
-        {isAssignedToActive &&
+        {/* Inline Manual Location Entry: shown ONCE if not yet locked (or when Admin edits location) */}
+        {((isAssignedToActive &&
           !(activeCheckpoint === 0 ? state.cp0Locked : isCheckpointFinalized) &&
-          !hasLocation && (
-            <form
-              onSubmit={handleSaveInlineLocation}
-              className="p-2 rounded-lg border border-amber-500/60 bg-amber-50 dark:bg-amber-500/10 flex items-center gap-1.5"
+          !isLocationLocked) ||
+          (isAdmin && isAdminEditingLoc)) && (
+          <form
+            onSubmit={handleSaveInlineLocation}
+            className="p-2 rounded-lg border border-amber-500/60 bg-amber-50 dark:bg-amber-500/10 flex items-center gap-1.5"
+          >
+            <MapPin className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <input
+              type="text"
+              maxLength={60}
+              value={locInput}
+              onChange={(e) => setLocInput(e.target.value)}
+              placeholder={`Enter manual CP ${activeCheckpoint} location (locks once saved)...`}
+              className="flex-1 min-w-0 min-h-[34px] px-2 rounded-md border border-stone-300 dark:border-slate-700 bg-white dark:bg-[#0e1524] text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+            <button
+              type="submit"
+              disabled={isSavingLoc || !locInput.trim()}
+              className="min-h-[34px] px-2.5 rounded-md bg-amber-500 text-slate-950 font-bold text-xs disabled:opacity-40 shrink-0 cursor-pointer"
             >
-              <MapPin className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-              <input
-                type="text"
-                maxLength={60}
-                value={locInput}
-                onChange={(e) => setLocInput(e.target.value)}
-                placeholder={`Enter manual CP ${activeCheckpoint} location...`}
-                className="flex-1 min-w-0 min-h-[34px] px-2 rounded-md border border-stone-300 dark:border-slate-700 bg-white dark:bg-[#0e1524] text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
-              />
+              {isAdminEditingLoc ? 'Save' : 'Lock'}
+            </button>
+            {isAdminEditingLoc && (
               <button
-                type="submit"
-                disabled={isSavingLoc || !locInput.trim()}
-                className="min-h-[34px] px-2.5 rounded-md bg-amber-500 text-slate-950 font-bold text-xs disabled:opacity-40 shrink-0 cursor-pointer"
+                type="button"
+                onClick={() => {
+                  setIsAdminEditingLoc(false);
+                  setLocInput('');
+                }}
+                className="min-h-[34px] px-2 rounded-md border border-stone-300 dark:border-slate-700 text-xs font-bold shrink-0 cursor-pointer"
               >
-                Confirm
+                <X className="w-3.5 h-3.5" />
               </button>
-            </form>
-          )}
+            )}
+          </form>
+        )}
 
         {/* View-Only Banner for Unassigned Checkpoints */}
         {!isAssignedToActive && (
@@ -616,18 +706,29 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
             </div>
           ) : (
             <>
-              <div className="rounded-xl border border-stone-200 dark:border-slate-800 bg-white dark:bg-[#121a2b] p-2.5 flex items-center gap-2">
-                <input
-                  type="text"
-                  aria-label="Event Title"
-                  value={eventTitleDraft}
-                  onChange={(e) => commitCp0Draft(e.target.value, cp0DraftItems)}
-                  placeholder="Perahera Event Title"
-                  className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524] text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                />
-                <span className="font-mono-num text-xs font-extrabold text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0">
-                  {numberedItems.length}u · {stats.totalBaseline}
-                </span>
+              <div className="rounded-xl border border-stone-200 dark:border-slate-800 bg-white dark:bg-[#121a2b] p-2.5 space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    aria-label="Event Title"
+                    value={eventTitleDraft}
+                    onChange={(e) => commitCp0Draft(e.target.value, cp0DraftItems)}
+                    placeholder="Perahera Event Title"
+                    className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524] text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                  <span className="font-mono-num text-xs font-extrabold text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0">
+                    {numberedItems.length}u · {stats.totalBaseline}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                    Auto-saved live to database on every Add / Edit
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400 font-normal">
+                    Locks only on Confirm below
+                  </span>
+                </div>
               </div>
 
               {PROCESSION_SECTIONS.map((section) => {
@@ -835,23 +936,24 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
                 {/* Continuous Numbered Items */}
                 <div className="divide-y divide-stone-200 dark:divide-slate-800/80">
                   {filteredItems.map((item) => {
-                    const submittedRecord =
-                      activeCheckpoint === 0
-                        ? cpData?.submittedItems?.[item.id]
-                        : cpData?.submittedItems?.[item.id];
+                    const submittedRecord = cpData?.submittedItems?.[item.id];
                     const isItemSubmitted =
                       activeCheckpoint === 0 ? true : Boolean(submittedRecord);
-                    const isLocked =
-                      activeCheckpoint === 0 || isItemSubmitted || isCheckpointFinalized;
+                    // Items lock ONLY at CP 0 or once the entire checkpoint is Finally Confirmed!
+                    const isRowLocked = activeCheckpoint === 0 || isCheckpointFinalized;
 
                     const editableValue = getEditableCount(item);
+                    const isValueModified =
+                      Boolean(submittedRecord) && editableValue !== submittedRecord!.count;
+                    const isSavingThisItem = Boolean(savingItemIds[item.id]);
+
                     const displayComparison =
                       activeCheckpoint === 0
                         ? compareCountAgainstBaseline(item.startCount, item.startCount)
-                        : isItemSubmitted && submittedRecord
-                        ? compareCountAgainstBaseline(submittedRecord.count, item.startCount)
                         : canEditRouteCp
                         ? compareCountAgainstBaseline(editableValue, item.startCount)
+                        : isItemSubmitted && submittedRecord
+                        ? compareCountAgainstBaseline(submittedRecord.count, item.startCount)
                         : compareCountAgainstBaseline(null, item.startCount);
 
                     const rowBgClass =
@@ -940,8 +1042,8 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
                             </div>
                           </div>
 
-                          {/* Right: Locked Badge (+ Admin Override Button) OR Compact Rush-Hour Stepper + Submit */}
-                          {isLocked ? (
+                          {/* Right: Locked Badge (CP 0 or Finalized CP) OR Editable Live-Saving Stepper + Instant Submit */}
+                          {isRowLocked ? (
                             <div className="flex items-center gap-1 shrink-0">
                               <div
                                 className={`min-h-[32px] px-2 rounded-lg border font-mono-num font-extrabold text-xs flex items-center gap-1 ${
@@ -994,7 +1096,7 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
                             <div className="flex items-center gap-1 shrink-0">
                               <button
                                 type="button"
-                                disabled={editableValue <= 0}
+                                disabled={editableValue <= 0 || isSavingThisItem}
                                 onClick={() => setEditableCount(item.id, editableValue - 1)}
                                 aria-label={`Decrease ${item.name}`}
                                 className="min-h-[36px] min-w-[34px] rounded-lg border border-stone-300 dark:border-slate-600 bg-stone-100 dark:bg-[#1c2840] disabled:opacity-35 text-slate-900 dark:text-white flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
@@ -1004,6 +1106,7 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
 
                               <button
                                 type="button"
+                                disabled={isSavingThisItem}
                                 onClick={() =>
                                   setKeypadItem({ item, inputValue: String(editableValue) })
                                 }
@@ -1013,6 +1116,8 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
                                     ? 'border-red-500 bg-red-100 dark:bg-red-950/80 text-red-900 dark:text-red-100'
                                     : displayComparison.status === 'extra'
                                     ? 'border-yellow-500 bg-yellow-100 dark:bg-yellow-950/80 text-yellow-950 dark:text-yellow-100'
+                                    : isItemSubmitted && !isValueModified
+                                    ? 'border-emerald-500/75 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-100'
                                     : 'border-stone-300 dark:border-slate-600 bg-stone-50 dark:bg-[#0e1524] text-slate-900 dark:text-slate-100'
                                 }`}
                               >
@@ -1021,6 +1126,7 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
 
                               <button
                                 type="button"
+                                disabled={isSavingThisItem}
                                 onClick={() => setEditableCount(item.id, editableValue + 1)}
                                 aria-label={`Increase ${item.name}`}
                                 className="min-h-[36px] min-w-[34px] rounded-lg border border-stone-300 dark:border-slate-600 bg-stone-100 dark:bg-[#1c2840] text-slate-900 dark:text-white flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
@@ -1030,14 +1136,37 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
 
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setConfirmSubmitTarget({ item, count: editableValue })
-                                }
-                                className="min-h-[36px] px-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-extrabold text-[11px] flex items-center gap-0.5 active:scale-95 transition-transform cursor-pointer"
+                                disabled={isSavingThisItem}
+                                onClick={() => handleInstantSubmitItem(item.id, editableValue)}
+                                className={`min-h-[36px] min-w-[66px] px-2 rounded-lg font-display font-extrabold text-[11px] flex items-center justify-center gap-0.5 active:scale-95 transition-all cursor-pointer ${
+                                  isItemSubmitted && !isValueModified
+                                    ? 'border border-emerald-500/70 bg-emerald-600/15 text-emerald-800 dark:text-emerald-300'
+                                    : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                                }`}
                               >
-                                <Check className="w-3 h-3 stroke-[3]" />
-                                <span>Submit</span>
+                                <Check className="w-3 h-3 stroke-[3] shrink-0" />
+                                <span>
+                                  {isSavingThisItem
+                                    ? '...'
+                                    : isItemSubmitted && !isValueModified
+                                    ? 'Saved'
+                                    : isValueModified
+                                    ? 'Update'
+                                    : 'Submit'}
+                                </span>
                               </button>
+                            </div>
+                          ) : isItemSubmitted && submittedRecord ? (
+                            <div
+                              className={`min-h-[32px] px-2.5 rounded-lg border font-mono-num font-extrabold text-xs flex items-center gap-1 shrink-0 ${
+                                displayComparison.status === 'missing'
+                                  ? 'border-red-500 bg-red-100 dark:bg-red-950/80 text-red-900 dark:text-red-100'
+                                  : displayComparison.status === 'extra'
+                                  ? 'border-yellow-500 bg-yellow-100 dark:bg-yellow-950/80 text-yellow-950 dark:text-yellow-100'
+                                  : 'border-emerald-500/70 bg-emerald-100 dark:bg-emerald-950/70 text-emerald-900 dark:text-emerald-100'
+                              }`}
+                            >
+                              <span>{submittedRecord.count}</span>
                             </div>
                           ) : (
                             <span className="font-mono-num text-[11px] text-slate-400 dark:text-slate-500 px-1.5 shrink-0">
@@ -1072,7 +1201,7 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
               </div>
             )}
 
-          {/* Stage 2 Lock: Finally Confirm Checkpoint Button */}
+          {/* Final Checkpoint Lock: Locks the entire checkpoint once all procession units pass */}
           {canEditRouteCp && (
             <section
               className={`rounded-xl border p-2.5 space-y-2 ${
@@ -1083,18 +1212,19 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
             >
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-display font-bold text-slate-900 dark:text-slate-100">
-                  Finally Confirm {activeCheckpoint === 9 ? 'CP 9 (Temple Return)' : `CP ${activeCheckpoint}`}
+                  Finally Confirm &amp; Lock{' '}
+                  {activeCheckpoint === 9 ? 'CP 9 (Temple Return)' : `CP ${activeCheckpoint}`}
                 </span>
                 <span className="font-mono-num font-bold text-amber-700 dark:text-amber-400">
-                  {stats.submitted}/{stats.totalUnits} done
+                  {stats.submitted}/{stats.totalUnits} saved live
                 </span>
               </div>
               <p className="text-[10.5px] text-slate-600 dark:text-slate-300">
                 {allUnitsSubmitted
                   ? activeCheckpoint === 9
-                    ? 'All units submitted! Tap below to finally confirm CP 9 and unlock Final Report PDF export.'
-                    : `All ${stats.totalUnits} units submitted. Tap below to permanently lock Checkpoint ${activeCheckpoint}.`
-                  : `Submit all ${stats.pending} remaining units above before final confirmation.`}
+                    ? 'All units are saved live! Once the entire procession has finished, tap below to permanently lock CP 9 and unlock Final Report PDF export.'
+                    : `All ${stats.totalUnits} units are saved live. You can still update any count above until you tap below to permanently lock Checkpoint ${activeCheckpoint}.`
+                  : `Every Submit saves live to the database right away. Submit the remaining ${stats.pending} unit(s) above, then confirm below to lock this checkpoint.`}
               </p>
               <button
                 type="button"
@@ -1155,79 +1285,7 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
         </div>
       )}
 
-      {/* CONFIRM GUARD: Stage 1 Per-Item Lock */}
-      {confirmSubmitTarget && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          {(() => {
-            const cmp = compareCountAgainstBaseline(
-              confirmSubmitTarget.count,
-              confirmSubmitTarget.item.startCount
-            );
-            return (
-              <div className="w-full max-w-sm rounded-t-2xl sm:rounded-2xl border border-stone-200 dark:border-slate-700 bg-white dark:bg-[#121a2b] p-4 space-y-3 pb-safe">
-                <div>
-                  <div className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
-                    CP {activeCheckpoint} · {cpData?.location || 'Location not set'}
-                  </div>
-                  <h2 className="font-display font-extrabold text-sm text-slate-900 dark:text-slate-50 mt-0.5">
-                    Confirm #{confirmSubmitTarget.item.seqNumber} {confirmSubmitTarget.item.name}?
-                  </h2>
-                </div>
-
-                <div
-                  className={`rounded-xl border p-2.5 flex items-center justify-between ${
-                    cmp.status === 'missing'
-                      ? 'border-red-500 bg-red-50 dark:bg-red-950/60 text-red-900 dark:text-red-100'
-                      : cmp.status === 'extra'
-                      ? 'border-yellow-500 bg-yellow-50 dark:bg-yellow-950/60 text-yellow-950 dark:text-yellow-100'
-                      : 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-900 dark:text-emerald-100'
-                  }`}
-                >
-                  <div>
-                    <div className="text-[11px] opacity-80">
-                      CP 0 Baseline: <strong className="font-mono-num">{cmp.referenceCount}</strong>
-                    </div>
-                    <div className="text-xs font-extrabold">{describeVariance(cmp.variance)}</div>
-                  </div>
-                  <div className="font-mono-num font-extrabold text-2xl">
-                    {confirmSubmitTarget.count}
-                  </div>
-                </div>
-
-                <p className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                  <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                  <span>Confirm Guard: Once confirmed, teams cannot edit this item again.</span>
-                </p>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={isSubmittingItem}
-                    onClick={() => setConfirmSubmitTarget(null)}
-                    className="min-h-[44px] rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800 text-xs font-bold cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isSubmittingItem}
-                    onClick={handleConfirmItemSubmission}
-                    className="min-h-[44px] rounded-xl bg-amber-500 text-slate-950 font-display font-extrabold text-xs cursor-pointer"
-                  >
-                    {isSubmittingItem ? 'Locking...' : 'Confirm & Lock'}
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-        </div>
-      )}
-
-      {/* CONFIRM GUARD: Stage 2 Final Checkpoint Lock */}
+      {/* CONFIRM GUARD: Final Checkpoint Lock */}
       {showFinalizeModal && (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"

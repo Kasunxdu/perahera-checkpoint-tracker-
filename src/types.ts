@@ -113,8 +113,9 @@ export interface SubmittedItemRecord {
 }
 
 export interface CheckpointData {
-  /** Manual checkpoint location entered & confirmed on login */
+  /** Manual checkpoint location entered & confirmed once on first login, then locked */
   location: string;
+  locationLocked?: boolean;
   locationSource: 'manual' | 'gps';
   coords: LocationCoordinates | null;
   locationConfirmedBy: string | null;
@@ -324,9 +325,17 @@ export function compareCheckpointItem(
   return compareCountAgainstBaseline(rawCurrent, item.startCount);
 }
 
+export function isCheckpointLocationLocked(cp: CheckpointData | undefined): boolean {
+  if (!cp) return false;
+  return Boolean(
+    (cp.locationLocked || cp.locationConfirmedAt) && cp.location && cp.location.trim().length > 0
+  );
+}
+
 export function createEmptyCheckpointData(defaultLocation = ''): CheckpointData {
   return {
     location: defaultLocation,
+    locationLocked: false,
     locationSource: 'manual',
     coords: null,
     locationConfirmedBy: null,

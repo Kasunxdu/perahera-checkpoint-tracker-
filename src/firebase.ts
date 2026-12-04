@@ -236,8 +236,13 @@ export function normalizePeraheraState(
             counts[itemId] = rec.count;
           }
         }
+        const locText = incoming.location || (key === '0' ? 'Temple Departure (CP 0)' : '');
+        const locLocked = Boolean(
+          (incoming.locationLocked || incoming.locationConfirmedAt) && locText.trim().length > 0
+        );
         checkpoints[key] = {
-          location: incoming.location || (key === '0' ? 'Temple Departure (CP 0)' : ''),
+          location: locText,
+          locationLocked: locLocked,
           locationSource: incoming.locationSource === 'gps' ? 'gps' : 'manual',
           coords: incoming.coords ?? null,
           locationConfirmedBy: incoming.locationConfirmedBy ?? null,

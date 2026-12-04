@@ -21,6 +21,7 @@ import {
   PeraheraState,
   SyncStatus,
   getCheckpointShortLabel,
+  isCheckpointLocationLocked,
 } from '../types';
 
 interface LoginScreenProps {
@@ -52,9 +53,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [passwordInput, setPasswordInput] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+  const [isLoggingInDirect, setIsLoggingInDirect] = useState(false);
   const [liveUpdateFlash, setLiveUpdateFlash] = useState(false);
 
-  // Step 2 after Team authentication: store teamId so assignments update live in real time
+  // Step 2 after Team authentication: ONLY shown when assigned checkpoint(s) do not yet have locked locations
   const [pendingTeamId, setPendingTeamId] = useState<string | null>(null);
   const [selectedCp, setSelectedCp] = useState<CheckpointNumber>(1);
   const [locationInputs, setLocationInputs] = useState<Record<number, string>>({});
@@ -66,6 +68,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     () => (pendingTeamId ? state.teams.find((t) => t.id === pendingTeamId) ?? null : null),
     [pendingTeamId, state.teams]
   );
+
+  // Split pendingTeam's assigned checkpoints into already-locked vs. needing one-time location lock
+  const pendingUnconfirmedCps = useMemo(() => {
+    if (!pendingTeam) return [] as CheckpointNumber[];
+    return pendingTeam.assignedCheckpoints.filter(
+      (cp) => !isCheckpointLocationLocked(state.checkpoints[String(cp)])
+    );
+  }, [pendingTeam, state.checkpoints]);
+
+  const pendingLockedCps = useMemo(() => {
+    if (!pendingTeam) return [] as CheckpointNumber[];
+    return pendingTeam.assignedCheckpoints.filter((cp) =>
+      isCheckpointLocationLocked(state.checkpoints[String(cp)])
+    );
+  }, [pendingTeam, state.checkpoints]);
 
   // Derive currently selected/typed team live from real-time state.teams
   const matchedPreviewTeam = useMemo(() => {
@@ -145,7 +162,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       ? 'Weak Signal / Offline'
       : 'Preview Mode';
 
-  const handleCredentialsSubmit = (e: React.FormEvent) => {
+  const pickResumeCheckpoint = (assigned: CheckpointNumber[]): CheckpointNumber => {
+    if (assigned.length === 0) return 1;
+    // Prefer the first unfinished assigned checkpoint so the team resumes right where they stopped
+    const unfinished = assigned.find((cp) =>
+      cp === 0 ? !state.cp0Locked : !state.checkpoints[String(cp)]?.isFinalized
+    );
+    return unfinished ?? assigned[0];
+  };
+
+  const handleCredentialsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const enteredName = teamNameInput.trim();
     const enteredPass = passwordInput.trim();
@@ -177,17 +203,37 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
 
     const assigned = matchedTeam.assignedCheckpoints;
-    const defaultCp: CheckpointNumber = assigned.length > 0 ? assigned[0] : 1;
-    const initialLocs: Record<number, string> = {};
-    for (const cp of assigned) {
-      initialLocs[cp] = state.checkpoints[String(cp)]?.location || '';
+    const unconfirmedCps = assigned.filter(
+      (cp) => !isCheckpointLocationLocked(state.checkpoints[String(cp)])
+    );
+    const resumeCp = pickResumeCheckpoint(assigned);
+
+    // If all assigned checkpoint locations are already confirmed & locked (or View-Only),
+    // skip the location prompt completely and resume right where the team left off!
+    if (unconfirmedCps.length === 0) {
+      setIsLoggingInDirect(true);
+      setError('');
+      try {
+        await onLoginTeamWithLocation({
+          teamId: matchedTeam.id,
+          teamName: matchedTeam.teamName,
+          activeCheckpoint: resumeCp,
+          locations: [],
+        });
+      } finally {
+        setIsLoggingInDirect(false);
+      }
+      return;
     }
-    if (assigned.length === 0) {
-      initialLocs[defaultCp] = state.checkpoints[String(defaultCp)]?.location || '';
+
+    // First-time setup (or newly assigned unconfirmed CP): ask ONLY for unconfirmed checkpoint locations
+    const initialLocs: Record<number, string> = {};
+    for (const cp of unconfirmedCps) {
+      initialLocs[cp] = state.checkpoints[String(cp)]?.location || '';
     }
 
     setPendingTeamId(matchedTeam.id);
-    setSelectedCp(defaultCp);
+    setSelectedCp(unconfirmedCps[0]);
     setLocationInputs(initialLocs);
     setLocationError('');
     setError('');
@@ -197,23 +243,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     e.preventDefault();
     if (!pendingTeam) return;
 
-    const activeLoc = (locationInputs[selectedCp] || '').trim();
-    if (!activeLoc) {
-      setLocationError(`Please type your ${getCheckpointShortLabel(selectedCp)} location to continue.`);
-      return;
-    }
-
-    const cpsToSave =
-      pendingTeam.assignedCheckpoints.length > 0
-        ? pendingTeam.assignedCheckpoints
-        : [selectedCp];
+    // Require location names for all unconfirmed assigned checkpoints so they lock once and are never re-asked
+    const cpsToLock =
+      pendingUnconfirmedCps.length > 0 ? pendingUnconfirmedCps : [selectedCp];
 
     const locations: { checkpoint: CheckpointNumber; location: string }[] = [];
-    for (const cp of cpsToSave) {
+    for (const cp of cpsToLock) {
       const val = (locationInputs[cp] || '').trim();
-      if (val) {
-        locations.push({ checkpoint: cp, location: val });
+      if (!val) {
+        setLocationError(
+          `Please enter the location name for ${getCheckpointShortLabel(cp)} before locking.`
+        );
+        return;
       }
+      locations.push({ checkpoint: cp, location: val });
     }
 
     setIsConfirming(true);
@@ -391,9 +434,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
             <button
               type="submit"
-              className="w-full min-h-[46px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 active:scale-[0.98] text-slate-950 font-display font-extrabold text-sm flex items-center justify-center gap-2 transition-transform cursor-pointer"
+              disabled={isLoggingInDirect}
+              className="w-full min-h-[46px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 active:scale-[0.98] text-slate-950 font-display font-extrabold text-sm flex items-center justify-center gap-2 transition-transform cursor-pointer"
             >
-              <span>Continue</span>
+              <span>{isLoggingInDirect ? 'Resuming Session...' : 'Continue'}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
 
@@ -457,7 +501,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </div>
           </form>
         ) : (
-          /* Step 2: Manual Checkpoint Location Confirmation */
+          /* Step 2: One-Time Manual Checkpoint Location Confirmation & Lock */
           <form
             onSubmit={handleConfirmLocationSubmit}
             className="rounded-2xl border border-stone-200 dark:border-slate-800 bg-white dark:bg-[#121a2b] p-4 space-y-3.5"
@@ -469,11 +513,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   <span>Signed in as {pendingTeam.teamName}</span>
                 </div>
                 <h1 className="font-display font-extrabold text-base text-slate-900 dark:text-slate-50">
-                  Where is your checkpoint location?
+                  Set Checkpoint Location (One-Time Lock)
                 </h1>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Select your active checkpoint and type the manual location name to log this
-                  session.
+                  Enter your checkpoint location name once. Once confirmed, it locks permanently so
+                  you will never be asked again on refresh or re-login.
                 </p>
               </div>
               <button
@@ -486,10 +530,36 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </button>
             </div>
 
-            {pendingTeam.assignedCheckpoints.length > 0 && (
+            {/* Already-locked locations shown read-only */}
+            {pendingLockedCps.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10.5px] font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                  <Lock className="w-3 h-3 shrink-0" />
+                  <span>Already Locked Locations</span>
+                </div>
+                <div className="grid grid-cols-1 gap-1">
+                  {pendingLockedCps.map((cp) => (
+                    <div
+                      key={cp}
+                      className="px-2.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs flex items-center justify-between gap-2"
+                    >
+                      <span className="font-mono-num font-bold text-emerald-800 dark:text-emerald-300 shrink-0">
+                        {getCheckpointShortLabel(cp)}
+                      </span>
+                      <span className="text-slate-800 dark:text-slate-200 truncate flex-1 text-right">
+                        {state.checkpoints[String(cp)]?.location}
+                      </span>
+                      <Lock className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {pendingTeam.assignedCheckpoints.length > 1 && (
               <div className="space-y-1.5">
                 <label className="block font-display font-bold text-xs text-slate-800 dark:text-slate-200">
-                  1. Active Assigned Checkpoint
+                  Starting Checkpoint
                 </label>
                 <div className="grid grid-cols-3 gap-1.5">
                   {pendingTeam.assignedCheckpoints.map((cp) => {
@@ -502,7 +572,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                           setSelectedCp(cp);
                           setLocationError('');
                         }}
-                        className={`min-h-[42px] rounded-xl border px-2 font-display font-bold text-xs transition-colors cursor-pointer ${
+                        className={`min-h-[40px] rounded-xl border px-2 font-display font-bold text-xs transition-colors cursor-pointer ${
                           active
                             ? 'bg-amber-500 text-slate-950 border-amber-400'
                             : 'bg-stone-50 dark:bg-[#0e1524] border-stone-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
@@ -516,11 +586,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </div>
             )}
 
+            {/* Input fields ONLY for checkpoints that do not yet have a locked location */}
             <div className="space-y-2.5">
-              {(pendingTeam.assignedCheckpoints.length > 0
-                ? pendingTeam.assignedCheckpoints
-                : [selectedCp]
-              ).map((cp) => {
+              {pendingUnconfirmedCps.map((cp) => {
                 const isActive = cp === selectedCp;
                 return (
                   <div key={cp} className="space-y-1">
@@ -528,9 +596,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       htmlFor={`cp-loc-${cp}`}
                       className="flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-200"
                     >
-                      <span>{getCheckpointShortLabel(cp)} Location</span>
-                      <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
-                        {isActive ? 'Required' : 'Optional now'}
+                      <span>{getCheckpointShortLabel(cp)} Location Name</span>
+                      <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                        Required · Locks once saved
                       </span>
                     </label>
                     <div className="relative">
@@ -577,11 +645,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               disabled={isConfirming}
               className="w-full min-h-[46px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 active:scale-[0.98] text-slate-950 font-display font-extrabold text-sm flex items-center justify-center gap-2 transition-transform cursor-pointer"
             >
-              <MapPin className="w-4 h-4" />
+              <Lock className="w-4 h-4" />
               <span>
                 {isConfirming
-                  ? 'Confirming Location...'
-                  : `Confirm ${getCheckpointShortLabel(selectedCp)} Location & Enter`}
+                  ? 'Locking Locations...'
+                  : `Confirm & Lock ${
+                      pendingUnconfirmedCps.length > 1 ? 'Locations' : 'Location'
+                    } & Enter`}
               </span>
             </button>
           </form>

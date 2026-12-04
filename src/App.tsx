@@ -20,7 +20,22 @@ import { PreviousCheckpointsView } from './components/PreviousCheckpointsView';
 import { FinalReportsView } from './components/FinalReportsView';
 
 const SESSION_STORAGE_KEY = 'perahera_auth_session_v3';
+const ACTIVE_CP_STORAGE_KEY = 'perahera_active_cp_v3';
 const THEME_STORAGE_KEY = 'perahera_theme';
+
+function loadSavedActiveCp(): CheckpointNumber {
+  try {
+    const raw = localStorage.getItem(ACTIVE_CP_STORAGE_KEY);
+    if (raw === null) return 1;
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 9) {
+      return parsed as CheckpointNumber;
+    }
+    return 1;
+  } catch {
+    return 1;
+  }
+}
 
 function loadSavedSession(): AuthSession | null {
   try {
@@ -65,7 +80,16 @@ export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(loadSavedTheme);
   const [session, setSession] = useState<AuthSession | null>(loadSavedSession);
   const [activeView, setActiveView] = useState<ActiveView>('checkpoint');
-  const [activeCheckpoint, setActiveCheckpoint] = useState<CheckpointNumber>(1);
+  const [activeCheckpoint, setActiveCheckpoint] = useState<CheckpointNumber>(loadSavedActiveCp);
+
+  const handleSelectCheckpoint = (cp: CheckpointNumber) => {
+    setActiveCheckpoint(cp);
+    try {
+      localStorage.setItem(ACTIVE_CP_STORAGE_KEY, String(cp));
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   // Sync dark/light class & Chrome Mobile address bar theme color
   useEffect(() => {
@@ -135,7 +159,19 @@ export default function App() {
     activeCheckpoint: CheckpointNumber;
     locations: { checkpoint: CheckpointNumber; location: string }[];
   }) => {
-    await recordTeamLoginAndLocations(params);
+    const liveTeam = state.teams.find((t) => t.id === params.teamId);
+    const savedCp = loadSavedActiveCp();
+    const resumeTargetCp: CheckpointNumber =
+      params.locations.length === 0 &&
+      liveTeam &&
+      liveTeam.assignedCheckpoints.includes(savedCp)
+        ? savedCp
+        : params.activeCheckpoint;
+
+    await recordTeamLoginAndLocations({
+      ...params,
+      activeCheckpoint: resumeTargetCp,
+    });
 
     const teamSession: AuthSession = {
       role: 'team',
@@ -144,7 +180,7 @@ export default function App() {
       loggedInAt: new Date().toISOString(),
     };
     setSession(teamSession);
-    setActiveCheckpoint(params.activeCheckpoint);
+    handleSelectCheckpoint(resumeTargetCp);
     setActiveView('checkpoint');
     try {
       localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(teamSession));
@@ -249,7 +285,7 @@ export default function App() {
             state={state}
             session={session}
             activeCheckpoint={activeCheckpoint}
-            onSelectCheckpoint={setActiveCheckpoint}
+            onSelectCheckpoint={handleSelectCheckpoint}
             onConfirmLocation={(cp, loc) => confirmCheckpointLocation(cp, loc, session)}
             onSaveCp0Draft={saveCp0Draft}
             onLockCp0={(title, items) => lockCheckpoint0(title, items, session)}

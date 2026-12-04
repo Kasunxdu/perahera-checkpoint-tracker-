@@ -13,6 +13,7 @@ import {
   createInitialPeraheraState,
   describeVariance,
   getNumberedProcessionItems,
+  isCheckpointLocationLocked,
 } from '../types';
 import {
   persistAtomicUpdate,
@@ -53,7 +54,7 @@ export function usePeraheraStore() {
     };
   }, []);
 
-  /** Record Team Login + Manual Location Confirmation immediately in RTDB */
+  /** Record Team Login + Lock Manual Locations (only writes locations not yet locked) */
   const recordTeamLoginAndLocations = useCallback(
     async (params: {
       teamId: string;
@@ -65,6 +66,7 @@ export function usePeraheraStore() {
       const now = new Date().toISOString();
       const nextCheckpoints = { ...current.checkpoints };
       const atomicUpdates: Record<string, unknown> = {};
+      const newlyLockedLabels: string[] = [];
 
       for (const locEntry of params.locations) {
         const cleanLoc = locEntry.location.trim();
@@ -72,22 +74,26 @@ export function usePeraheraStore() {
         const key = String(locEntry.checkpoint);
         const existing = nextCheckpoints[key];
         if (!existing) continue;
+        // Never overwrite an already-locked checkpoint location
+        if (isCheckpointLocationLocked(existing)) continue;
 
         nextCheckpoints[key] = {
           ...existing,
           location: cleanLoc,
+          locationLocked: true,
           locationSource: 'manual',
           locationConfirmedBy: params.teamName,
           locationConfirmedAt: now,
         };
         atomicUpdates[`checkpoints/${key}/location`] = cleanLoc;
+        atomicUpdates[`checkpoints/${key}/locationLocked`] = true;
         atomicUpdates[`checkpoints/${key}/locationSource`] = 'manual';
         atomicUpdates[`checkpoints/${key}/locationConfirmedBy`] = params.teamName;
         atomicUpdates[`checkpoints/${key}/locationConfirmedAt`] = now;
+        newlyLockedLabels.push(`CP ${locEntry.checkpoint}: "${cleanLoc}"`);
       }
 
       const activeLoc =
-        params.locations.find((l) => l.checkpoint === params.activeCheckpoint)?.location.trim() ||
         nextCheckpoints[String(params.activeCheckpoint)]?.location ||
         `CP ${params.activeCheckpoint}`;
 
@@ -100,7 +106,10 @@ export function usePeraheraStore() {
         actorTeamId: params.teamId,
         checkpoint: params.activeCheckpoint,
         location: activeLoc,
-        summary: `${params.teamName} logged in and confirmed CP ${params.activeCheckpoint} location: "${activeLoc}".`,
+        summary:
+          newlyLockedLabels.length > 0
+            ? `${params.teamName} logged in and locked locations (${newlyLockedLabels.join(', ')}).`
+            : `${params.teamName} resumed session at CP ${params.activeCheckpoint} (${activeLoc}).`,
       };
 
       const nextState: PeraheraState = {
@@ -119,7 +128,7 @@ export function usePeraheraStore() {
     []
   );
 
-  /** Manual location confirmation when switching to another assigned checkpoint */
+  /** Confirm & Lock manual location once (teams cannot overwrite once locked; Admin can fix) */
   const confirmCheckpointLocation = useCallback(
     async (checkpoint: CheckpointNumber, rawLocation: string, session: AuthSession) => {
       const current = stateRef.current;
@@ -128,6 +137,11 @@ export function usePeraheraStore() {
       const key = String(checkpoint);
       const existing = current.checkpoints[key];
       if (!existing) return;
+
+      // Teams cannot overwrite an already-locked location
+      if (session.role !== 'admin' && isCheckpointLocationLocked(existing)) {
+        return;
+      }
 
       const now = new Date().toISOString();
       const actorName = session.role === 'admin' ? `Admin (${session.username})` : session.teamName;
@@ -142,7 +156,10 @@ export function usePeraheraStore() {
         actorTeamId,
         checkpoint,
         location,
-        summary: `CP ${checkpoint} location confirmed as "${location}" by ${actorName}.`,
+        summary:
+          session.role === 'admin' && isCheckpointLocationLocked(existing)
+            ? `ADMIN UPDATED CP ${checkpoint} location: "${existing.location}" → "${location}" by ${actorName}.`
+            : `CP ${checkpoint} location confirmed & locked as "${location}" by ${actorName}.`,
       };
 
       const nextState: PeraheraState = {
@@ -152,6 +169,7 @@ export function usePeraheraStore() {
           [key]: {
             ...existing,
             location,
+            locationLocked: true,
             locationSource: 'manual',
             locationConfirmedBy: actorName,
             locationConfirmedAt: now,
@@ -164,6 +182,7 @@ export function usePeraheraStore() {
       await persistAtomicUpdate({
         atomicUpdates: {
           [`checkpoints/${key}/location`]: location,
+          [`checkpoints/${key}/locationLocked`]: true,
           [`checkpoints/${key}/locationSource`]: 'manual',
           [`checkpoints/${key}/locationConfirmedBy`]: actorName,
           [`checkpoints/${key}/locationConfirmedAt`]: now,
@@ -175,18 +194,25 @@ export function usePeraheraStore() {
     []
   );
 
-  /** Save CP 0 draft procession items before CP 0 is locked */
+  /** Save CP 0 draft procession items immediately & atomically to RTDB before CP 0 is locked */
   const saveCp0Draft = useCallback(async (eventTitle: string, items: ProcessionItem[]) => {
     const current = stateRef.current;
     if (current.cp0Locked) return;
 
+    const cleanTitle = eventTitle.trim() || 'Annual Maha Perahera';
     const next: PeraheraState = {
       ...current,
-      eventTitle: eventTitle.trim() || 'Annual Maha Perahera',
+      eventTitle: cleanTitle,
       items,
     };
     setState(next);
-    await persistFullPeraheraState(next);
+    await persistAtomicUpdate({
+      atomicUpdates: {
+        eventTitle: cleanTitle,
+        items,
+      },
+      fallbackFullState: next,
+    });
   }, []);
 
   /** Lock Checkpoint 0 (Initial Baseline) — fixed Perahera Pelagasma order */
@@ -261,7 +287,7 @@ export function usePeraheraStore() {
     []
   );
 
-  /** Stage 1 Lock: Submit & Confirm a single item at CP 1–9 (locked permanently for teams) */
+  /** Save/Update a single item immediately to RTDB (remains editable until Checkpoint Final Confirmation locks the CP) */
   const submitAndLockItem = useCallback(
     async (
       checkpoint: CheckpointNumber,
@@ -277,14 +303,13 @@ export function usePeraheraStore() {
       const existingCp = current.checkpoints[key];
       if (!existingCp || existingCp.isFinalized) return;
 
-      // Teams can never overwrite an already-confirmed item
-      if (existingCp.submittedItems?.[itemId]) return;
-
       const clampedValue = Math.max(0, Math.min(9999, Math.floor(rawValue)));
       const numbered = getNumberedProcessionItems(current.items);
       const item = numbered.find((i) => i.id === itemId);
       if (!item) return;
 
+      const prevRecord = existingCp.submittedItems?.[itemId];
+      const prevValue = prevRecord ? prevRecord.count : null;
       const baseline = item.startCount;
       const variance = clampedValue - baseline;
       const now = new Date().toISOString();
@@ -300,6 +325,8 @@ export function usePeraheraStore() {
         location: loc,
       };
 
+      const actionVerb = prevValue === null ? 'Submitted' : `Updated (${prevValue} → ${clampedValue})`;
+
       const logEntry: ActivityLogEntry = {
         id: makeId('log'),
         timestamp: now,
@@ -313,11 +340,13 @@ export function usePeraheraStore() {
         itemSeqNumber: item.seqNumber,
         itemName: item.name,
         sectionId: item.sectionId,
-        previousValue: null,
+        previousValue: prevValue,
         newValue: clampedValue,
         referenceValue: baseline,
         variance,
-        summary: `CP ${checkpoint} (${loc}) · #${item.seqNumber} ${item.name}: Submitted ${clampedValue} vs CP 0 (${baseline}) — ${describeVariance(variance)}`,
+        summary: `CP ${checkpoint} (${loc}) · #${item.seqNumber} ${item.name}: ${actionVerb} ${
+          prevValue === null ? clampedValue : ''
+        } vs CP 0 (${baseline}) — ${describeVariance(variance)}`.replace(/\s+/g, ' '),
       };
 
       const nextState: PeraheraState = {
