@@ -12,6 +12,7 @@ import {
 } from './types';
 import { usePeraheraStore } from './hooks/usePeraheraStore';
 import { LoginScreen } from './components/LoginScreen';
+import { PeraheraIntroSplash } from './components/PeraheraIntroSplash';
 import { AdminEnvironment } from './components/AdminEnvironment';
 import { ActiveView, TopBar } from './components/TopBar';
 import { BottomNav } from './components/BottomNav';
@@ -69,6 +70,7 @@ export default function App() {
     saveCp0Draft,
     lockCheckpoint0,
     submitAndLockItem,
+    updateProcessionAtCp1,
     finalizeCheckpoint,
     adminOverrideItemCount,
     adminUnlockCheckpoint,
@@ -79,6 +81,7 @@ export default function App() {
 
   const [theme, setTheme] = useState<'dark' | 'light'>(loadSavedTheme);
   const [session, setSession] = useState<AuthSession | null>(loadSavedSession);
+  const [showIntroSplash, setShowIntroSplash] = useState<boolean>(true);
   const [activeView, setActiveView] = useState<ActiveView>('checkpoint');
   const [activeCheckpoint, setActiveCheckpoint] = useState<CheckpointNumber>(loadSavedActiveCp);
 
@@ -190,6 +193,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    setShowIntroSplash(false);
     setSession(null);
     try {
       localStorage.removeItem(SESSION_STORAGE_KEY);
@@ -209,8 +213,11 @@ export default function App() {
     return count;
   }, [state, activeCheckpoint]);
 
-  // 1. Stealth Login + Manual Location Flow
+  // 1. Opening Line-Vector Procession Animation + Stealth Login Flow
   if (!session) {
+    if (showIntroSplash) {
+      return <PeraheraIntroSplash onComplete={() => setShowIntroSplash(false)} />;
+    }
     return (
       <LoginScreen
         state={state}
@@ -255,6 +262,7 @@ export default function App() {
         onSaveCp0Draft={saveCp0Draft}
         onLockCp0={(title, items) => lockCheckpoint0(title, items, session)}
         onSubmitItem={(cp, itemId, count) => submitAndLockItem(cp, itemId, count, session)}
+        onUpdateProcessionAtCp1={(params) => updateProcessionAtCp1({ ...params, session })}
         onFinalizeCheckpoint={(cp) => finalizeCheckpoint(cp, session)}
         onAdminOverrideItem={(params) =>
           adminOverrideItemCount({ ...params, adminUsername: session.username })
@@ -290,6 +298,7 @@ export default function App() {
             onSaveCp0Draft={saveCp0Draft}
             onLockCp0={(title, items) => lockCheckpoint0(title, items, session)}
             onSubmitItem={(cp, itemId, count) => submitAndLockItem(cp, itemId, count, session)}
+            onUpdateProcessionAtCp1={(params) => updateProcessionAtCp1({ ...params, session })}
             onFinalizeCheckpoint={(cp) => finalizeCheckpoint(cp, session)}
             onOpenPreviousCheckpoints={() => setActiveView('previous')}
           />

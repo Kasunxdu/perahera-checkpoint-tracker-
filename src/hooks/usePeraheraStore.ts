@@ -14,6 +14,7 @@ import {
   describeVariance,
   getNumberedProcessionItems,
   isCheckpointLocationLocked,
+  reindexProcessionItems,
 } from '../types';
 import {
   persistAtomicUpdate,
@@ -264,6 +265,7 @@ export function usePeraheraStore() {
           lastUpdatedBy: actorName,
           lastUpdatedTeamId: actorTeamId,
           lastUpdatedAt: now,
+          firstEntryAt: current.checkpoints['0']?.firstEntryAt || now,
           isFinalized: true,
           finalizedBy: actorName,
           finalizedAt: now,
@@ -276,7 +278,7 @@ export function usePeraheraStore() {
         cp0Locked: true,
         cp0LockedAt: now,
         cp0LockedBy: actorName,
-        items: numbered.map(({ seqNumber: _seq, ...rest }) => rest),
+        items: reindexProcessionItems(numbered.map(({ seqNumber: _seq, ...rest }) => rest)),
         checkpoints: nextCheckpoints,
         activityLog: [...current.activityLog, logEntry],
       };
@@ -349,6 +351,12 @@ export function usePeraheraStore() {
         } vs CP 0 (${baseline}) — ${describeVariance(variance)}`.replace(/\s+/g, ' '),
       };
 
+      const existingSubmittedTimes = Object.values(existingCp.submittedItems || {})
+        .map((r) => r?.submittedAt)
+        .filter((ts): ts is string => Boolean(ts))
+        .sort();
+      const firstEntryAt = existingCp.firstEntryAt || existingSubmittedTimes[0] || now;
+
       const nextState: PeraheraState = {
         ...current,
         checkpoints: {
@@ -366,6 +374,7 @@ export function usePeraheraStore() {
             lastUpdatedBy: actorName,
             lastUpdatedTeamId: actorTeamId,
             lastUpdatedAt: now,
+            firstEntryAt,
           },
         },
         activityLog: [...current.activityLog, logEntry],
@@ -379,10 +388,160 @@ export function usePeraheraStore() {
           [`checkpoints/${key}/lastUpdatedBy`]: actorName,
           [`checkpoints/${key}/lastUpdatedTeamId`]: actorTeamId,
           [`checkpoints/${key}/lastUpdatedAt`]: now,
+          [`checkpoints/${key}/firstEntryAt`]: firstEntryAt,
         },
         logEntry,
         fallbackFullState: nextState,
       });
+    },
+    []
+  );
+
+  /**
+   * CP 1 Procession Order Adjustment (accessible to CP 1 assigned team AND Secret Admin while CP 1 is unlocked).
+   * Reordering, editing, inserting, or deleting items at CP 1 automatically syncs back to the CP 0 baseline
+   * so CP 2–9 always compare cleanly against the updated procession list and counts.
+   */
+  const updateProcessionAtCp1 = useCallback(
+    async (params: {
+      nextItems: ProcessionItem[];
+      session: AuthSession;
+      summary: string;
+      newlyAddedItem?: { id: string; count: number };
+      syncCp1ItemCount?: { id: string; count: number };
+    }) => {
+      const current = stateRef.current;
+      if (!current.cp0Locked) return;
+      const cp1 = current.checkpoints['1'];
+      if (!cp1 || cp1.isFinalized) return;
+
+      const now = new Date().toISOString();
+      const actorName =
+        params.session.role === 'admin'
+          ? `Admin (${params.session.username})`
+          : params.session.teamName;
+      const actorTeamId = params.session.role === 'admin' ? 'admin' : params.session.teamId;
+      const cp0 = current.checkpoints['0'];
+      const cp0Loc = cp0?.location || 'Temple Departure (CP 0)';
+      const cp1Loc = cp1.location || 'Checkpoint 1';
+
+      const reindexed = reindexProcessionItems(params.nextItems);
+      const validIds = new Set(reindexed.map((it) => it.id));
+
+      // Sync CP 0 baseline submittedItems & counts with the updated procession list
+      const nextCp0Submitted: Record<string, SubmittedItemRecord> = {};
+      const nextCp0Counts: Record<string, number> = {};
+      for (const item of reindexed) {
+        const prevCp0Rec = cp0?.submittedItems?.[item.id];
+        nextCp0Submitted[item.id] = {
+          count: item.startCount,
+          submittedBy: prevCp0Rec?.submittedBy || actorName,
+          submittedTeamId: prevCp0Rec?.submittedTeamId || actorTeamId,
+          submittedAt: prevCp0Rec?.submittedAt || now,
+          location: prevCp0Rec?.location || cp0Loc,
+        };
+        nextCp0Counts[item.id] = item.startCount;
+      }
+
+      // Keep CP 1 submitted items in sync (prune deleted items, auto-record newly added or count-edited item)
+      const nextCp1Submitted: Record<string, SubmittedItemRecord> = {};
+      const nextCp1Counts: Record<string, number> = {};
+      for (const [id, rec] of Object.entries(cp1.submittedItems || {})) {
+        if (validIds.has(id)) {
+          nextCp1Submitted[id] = rec;
+          nextCp1Counts[id] = rec.count;
+        }
+      }
+
+      if (params.newlyAddedItem && validIds.has(params.newlyAddedItem.id)) {
+        const clamped = Math.max(0, Math.min(9999, Math.floor(params.newlyAddedItem.count)));
+        nextCp1Submitted[params.newlyAddedItem.id] = {
+          count: clamped,
+          submittedBy: actorName,
+          submittedTeamId: actorTeamId,
+          submittedAt: now,
+          location: cp1Loc,
+        };
+        nextCp1Counts[params.newlyAddedItem.id] = clamped;
+      }
+
+      if (params.syncCp1ItemCount && validIds.has(params.syncCp1ItemCount.id)) {
+        const clamped = Math.max(0, Math.min(9999, Math.floor(params.syncCp1ItemCount.count)));
+        nextCp1Submitted[params.syncCp1ItemCount.id] = {
+          count: clamped,
+          submittedBy: actorName,
+          submittedTeamId: actorTeamId,
+          submittedAt: now,
+          location: cp1Loc,
+        };
+        nextCp1Counts[params.syncCp1ItemCount.id] = clamped;
+      }
+
+      const existingCp1Times = Object.values(nextCp1Submitted)
+        .map((r) => r?.submittedAt)
+        .filter((ts): ts is string => Boolean(ts))
+        .sort();
+      const nextCp1FirstEntryAt = cp1.firstEntryAt || existingCp1Times[0] || now;
+
+      // Also prune any removed item IDs from CP 2–9 so matrix stays completely clean
+      const nextCheckpoints: Record<string, typeof cp1> = { ...current.checkpoints };
+      nextCheckpoints['0'] = {
+        ...cp0,
+        submittedItems: nextCp0Submitted,
+        counts: nextCp0Counts,
+        lastUpdatedBy: actorName,
+        lastUpdatedTeamId: actorTeamId,
+        lastUpdatedAt: now,
+      };
+      nextCheckpoints['1'] = {
+        ...cp1,
+        submittedItems: nextCp1Submitted,
+        counts: nextCp1Counts,
+        lastUpdatedBy: actorName,
+        lastUpdatedTeamId: actorTeamId,
+        lastUpdatedAt: now,
+        firstEntryAt: nextCp1FirstEntryAt,
+      };
+
+      for (const cpKey of ['2', '3', '4', '5', '6', '7', '8', '9']) {
+        const otherCp = current.checkpoints[cpKey];
+        if (!otherCp) continue;
+        const cleanedSub: Record<string, SubmittedItemRecord> = {};
+        const cleanedCounts: Record<string, number> = {};
+        for (const [id, rec] of Object.entries(otherCp.submittedItems || {})) {
+          if (validIds.has(id)) {
+            cleanedSub[id] = rec;
+            cleanedCounts[id] = rec.count;
+          }
+        }
+        nextCheckpoints[cpKey] = {
+          ...otherCp,
+          submittedItems: cleanedSub,
+          counts: cleanedCounts,
+        };
+      }
+
+      const logEntry: ActivityLogEntry = {
+        id: makeId('log'),
+        timestamp: now,
+        actionType: 'CP1_LIST_UPDATED',
+        actorRole: params.session.role,
+        actorName,
+        actorTeamId,
+        checkpoint: 1,
+        location: cp1Loc,
+        summary: `CP 1 Order Sync → CP 0 Baseline (${actorName}): ${params.summary}`,
+      };
+
+      const nextState: PeraheraState = {
+        ...current,
+        items: reindexed,
+        checkpoints: nextCheckpoints,
+        activityLog: [...current.activityLog, logEntry],
+      };
+
+      setState(nextState);
+      await persistFullPeraheraState(nextState);
     },
     []
   );
@@ -803,6 +962,7 @@ export function usePeraheraStore() {
     saveCp0Draft,
     lockCheckpoint0,
     submitAndLockItem,
+    updateProcessionAtCp1,
     finalizeCheckpoint,
     adminOverrideItemCount,
     adminUnlockCheckpoint,

@@ -52,6 +52,12 @@ interface AdminEnvironmentProps {
   onSaveCp0Draft: (eventTitle: string, items: ProcessionItem[]) => Promise<void>;
   onLockCp0: (eventTitle: string, items: ProcessionItem[]) => Promise<void>;
   onSubmitItem: (checkpoint: CheckpointNumber, itemId: string, count: number) => Promise<void>;
+  onUpdateProcessionAtCp1: (params: {
+    nextItems: ProcessionItem[];
+    summary: string;
+    newlyAddedItem?: { id: string; count: number };
+    syncCp1ItemCount?: { id: string; count: number };
+  }) => Promise<void>;
   onFinalizeCheckpoint: (checkpoint: CheckpointNumber) => Promise<void>;
   onAdminOverrideItem: (params: {
     checkpoint: CheckpointNumber;
@@ -77,6 +83,7 @@ export const AdminEnvironment: React.FC<AdminEnvironmentProps> = ({
   onSaveCp0Draft,
   onLockCp0,
   onSubmitItem,
+  onUpdateProcessionAtCp1,
   onFinalizeCheckpoint,
   onAdminOverrideItem,
   onAdminUnlockCheckpoint,
@@ -676,6 +683,7 @@ export const AdminEnvironment: React.FC<AdminEnvironmentProps> = ({
             onSaveCp0Draft={onSaveCp0Draft}
             onLockCp0={onLockCp0}
             onSubmitItem={onSubmitItem}
+            onUpdateProcessionAtCp1={onUpdateProcessionAtCp1}
             onFinalizeCheckpoint={onFinalizeCheckpoint}
             onAdminOverrideItem={onAdminOverrideItem}
             onAdminUnlockCheckpoint={onAdminUnlockCheckpoint}

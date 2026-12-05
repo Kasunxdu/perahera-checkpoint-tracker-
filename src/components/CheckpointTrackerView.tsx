@@ -15,8 +15,8 @@ import {
   X,
   Pencil,
   Trash2,
-  ArrowUp,
-  ArrowDown,
+  ArrowUpDown,
+  Music2,
   Flag,
 } from 'lucide-react';
 import {
@@ -27,17 +27,20 @@ import {
   PROCESSION_SECTIONS,
   PeraheraState,
   ProcessionItem,
+  ProcessionItemType,
   SectionId,
   compareCheckpointItem,
   compareCountAgainstBaseline,
-  describeVariance,
   formatTimeOnly,
   formatVariance,
   getAssignedTeamsForCheckpoint,
   getCheckpointLabel,
   getNumberedProcessionItems,
+  insertProcessionItemAtPosition,
   isCheckpointLocationLocked,
+  isInstrumentItem,
   isTeamAssignedToCheckpoint,
+  moveProcessionItemToPosition,
 } from '../types';
 
 const CP_DRAFTS_STORAGE_KEY = 'perahera_cp_drafts_v3';
@@ -90,6 +93,12 @@ interface CheckpointTrackerViewProps {
     itemId: string,
     count: number
   ) => Promise<void>;
+  onUpdateProcessionAtCp1?: (params: {
+    nextItems: ProcessionItem[];
+    summary: string;
+    newlyAddedItem?: { id: string; count: number };
+    syncCp1ItemCount?: { id: string; count: number };
+  }) => Promise<void>;
   onFinalizeCheckpoint: (checkpoint: CheckpointNumber) => Promise<void>;
   onAdminOverrideItem?: (params: {
     checkpoint: CheckpointNumber;
@@ -110,6 +119,7 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
   onSaveCp0Draft,
   onLockCp0,
   onSubmitItem,
+  onUpdateProcessionAtCp1,
   onFinalizeCheckpoint,
   onAdminOverrideItem,
   onAdminUnlockCheckpoint,
@@ -130,8 +140,41 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
   const [newUnitCounts, setNewUnitCounts] = useState<Record<SectionId, number>>(
     initialCp0Inputs.counts
   );
+  const [newUnitPositions, setNewUnitPositions] = useState<Record<SectionId, string>>({
+    dhathu: '',
+    vishnu: '',
+    vibhishana: '',
+    katharagama: '',
+  });
   const [showLockCp0Modal, setShowLockCp0Modal] = useState(false);
   const [isLockingCp0, setIsLockingCp0] = useState(false);
+
+  // Cascading Position-Number Move Modal (works in both CP 0 and unlocked CP 1)
+  const [moveModalTarget, setMoveModalTarget] = useState<{
+    mode: 'cp0' | 'cp1';
+    item: NumberedProcessionItem;
+    targetPosInput: string;
+  } | null>(null);
+  const [isApplyingOrderChange, setIsApplyingOrderChange] = useState(false);
+
+  // CP 1 Insert Unit / Instrument Modal (syncs back to CP 0 baseline)
+  const [cp1AddModal, setCp1AddModal] = useState<{
+    itemType: ProcessionItemType;
+    sectionId: SectionId;
+    name: string;
+    countInput: string;
+    positionInput: string;
+  } | null>(null);
+
+  // CP 1 Edit Item Modal (syncs name, type, position #, count, or removal back to CP 0 baseline)
+  const [cp1EditModal, setCp1EditModal] = useState<{
+    item: NumberedProcessionItem;
+    name: string;
+    itemType: ProcessionItemType;
+    countInput: string;
+    positionInput: string;
+    confirmDelete: boolean;
+  } | null>(null);
 
   // Persist local unsubmitted drafts to localStorage so phone sleep / refresh never loses edits
   useEffect(() => {
@@ -217,6 +260,8 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
     isAssignedToActive &&
     !isCheckpointFinalized &&
     (hasLocation || isAdmin);
+  const canManageCp1Order =
+    activeCheckpoint === 1 && canEditRouteCp && Boolean(onUpdateProcessionAtCp1);
 
   const getDraftKey = (cp: CheckpointNumber, itemId: string) => `${cp}:${itemId}`;
 
@@ -302,28 +347,36 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
     };
   }, [state, activeCheckpoint, numberedItems]);
 
-  // CP 0 Draft handlers
+  // CP 0 Draft handlers (with cascading position-number insertion & Instrument support)
   const commitCp0Draft = (nextTitle: string, nextItems: ProcessionItem[]) => {
     setEventTitleDraft(nextTitle);
     setCp0DraftItems(nextItems);
     void onSaveCp0Draft(nextTitle, nextItems);
   };
 
-  const handleAddCp0Item = (sectionId: SectionId) => {
+  const handleAddCp0Item = (sectionId: SectionId, itemType: ProcessionItemType = 'unit') => {
     const trimmed = newUnitNames[sectionId].trim();
     if (!trimmed) return;
-    const sectionItems = cp0DraftItems.filter((i) => i.sectionId === sectionId);
-    const maxOrder = sectionItems.reduce((max, i) => Math.max(max, i.order), -1);
-    const created: ProcessionItem = {
-      id: `unit-${sectionId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    const rawPos = newUnitPositions[sectionId]?.trim() || '';
+    const parsedPos = rawPos ? parseInt(rawPos, 10) : null;
+    const targetSeq =
+      parsedPos !== null && !Number.isNaN(parsedPos) && parsedPos >= 1 ? parsedPos : null;
+
+    const created: Omit<ProcessionItem, 'order'> = {
+      id: `${itemType === 'instrument' ? 'inst' : 'unit'}-${sectionId}-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 6)}`,
       sectionId,
       name: trimmed,
       startCount: Math.max(1, Math.min(9999, newUnitCounts[sectionId] || 1)),
-      order: maxOrder + 1,
+      itemType,
     };
-    commitCp0Draft(eventTitleDraft, [...cp0DraftItems, created]);
+
+    const nextItems = insertProcessionItemAtPosition(cp0DraftItems, created, targetSeq);
+    commitCp0Draft(eventTitleDraft, nextItems);
     setNewUnitNames((prev) => ({ ...prev, [sectionId]: '' }));
     setNewUnitCounts((prev) => ({ ...prev, [sectionId]: 1 }));
+    setNewUnitPositions((prev) => ({ ...prev, [sectionId]: '' }));
   };
 
   const handleUpdateCp0Item = (id: string, patch: Partial<ProcessionItem>) => {
@@ -340,19 +393,171 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
     );
   };
 
-  const handleMoveCp0Item = (sectionId: SectionId, id: string, dir: -1 | 1) => {
-    const sectionItems = cp0DraftItems
-      .filter((i) => i.sectionId === sectionId)
-      .sort((a, b) => a.order - b.order);
-    const idx = sectionItems.findIndex((i) => i.id === id);
-    const target = idx + dir;
-    if (idx < 0 || target < 0 || target >= sectionItems.length) return;
-    const copy = [...sectionItems];
-    const [moved] = copy.splice(idx, 1);
-    copy.splice(target, 0, moved);
-    const reindexed = copy.map((item, i) => ({ ...item, order: i }));
-    const others = cp0DraftItems.filter((i) => i.sectionId !== sectionId);
-    commitCp0Draft(eventTitleDraft, [...others, ...reindexed]);
+  const handleConfirmMovePosition = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!moveModalTarget) return;
+    const parsed = parseInt(moveModalTarget.targetPosInput, 10);
+    if (Number.isNaN(parsed) || parsed < 1) return;
+
+    const maxPos = numberedItems.length;
+    const clampedTarget = Math.max(1, Math.min(maxPos, parsed));
+    if (clampedTarget === moveModalTarget.item.seqNumber) {
+      setMoveModalTarget(null);
+      return;
+    }
+
+    if (moveModalTarget.mode === 'cp0') {
+      const nextItems = moveProcessionItemToPosition(
+        cp0DraftItems,
+        moveModalTarget.item.id,
+        clampedTarget
+      );
+      commitCp0Draft(eventTitleDraft, nextItems);
+      setMoveModalTarget(null);
+      return;
+    }
+
+    if (onUpdateProcessionAtCp1) {
+      setIsApplyingOrderChange(true);
+      try {
+        const nextItems = moveProcessionItemToPosition(
+          state.items,
+          moveModalTarget.item.id,
+          clampedTarget
+        );
+        await onUpdateProcessionAtCp1({
+          nextItems,
+          summary: `Moved "${moveModalTarget.item.name}" from #${moveModalTarget.item.seqNumber} → #${clampedTarget}`,
+        });
+        setMoveModalTarget(null);
+      } finally {
+        setIsApplyingOrderChange(false);
+      }
+    }
+  };
+
+  const handleConfirmCp1Add = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cp1AddModal || !onUpdateProcessionAtCp1) return;
+    const cleanName = cp1AddModal.name.trim();
+    const parsedCount = parseInt(cp1AddModal.countInput, 10);
+    if (!cleanName || Number.isNaN(parsedCount) || parsedCount < 1) return;
+
+    const clampedCount = Math.max(1, Math.min(9999, parsedCount));
+    const rawPos = cp1AddModal.positionInput.trim();
+    const parsedPos = rawPos ? parseInt(rawPos, 10) : null;
+    const targetSeq =
+      parsedPos !== null && !Number.isNaN(parsedPos) && parsedPos >= 1 ? parsedPos : null;
+
+    const newId = `${
+      cp1AddModal.itemType === 'instrument' ? 'inst' : 'unit'
+    }-${cp1AddModal.sectionId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const nextItems = insertProcessionItemAtPosition(
+      state.items,
+      {
+        id: newId,
+        sectionId: cp1AddModal.sectionId,
+        name: cleanName,
+        startCount: clampedCount,
+        itemType: cp1AddModal.itemType,
+      },
+      targetSeq
+    );
+
+    const insertedNumbered = getNumberedProcessionItems(nextItems).find((i) => i.id === newId);
+    const kindLabel = cp1AddModal.itemType === 'instrument' ? 'Instrument' : 'Unit';
+
+    setIsApplyingOrderChange(true);
+    try {
+      await onUpdateProcessionAtCp1({
+        nextItems,
+        newlyAddedItem: { id: newId, count: clampedCount },
+        summary: `Inserted ${kindLabel} "${cleanName}" (Count: ${clampedCount}) at #${
+          insertedNumbered?.seqNumber ?? nextItems.length
+        }`,
+      });
+      setCp1AddModal(null);
+    } finally {
+      setIsApplyingOrderChange(false);
+    }
+  };
+
+  const handleConfirmCp1Edit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cp1EditModal || !onUpdateProcessionAtCp1) return;
+    const cleanName = cp1EditModal.name.trim();
+    const parsedCount = parseInt(cp1EditModal.countInput, 10);
+    if (!cleanName || Number.isNaN(parsedCount) || parsedCount < 0) return;
+
+    const clampedCount = Math.max(0, Math.min(9999, parsedCount));
+    const parsedPos = parseInt(cp1EditModal.positionInput, 10);
+    const targetSeq =
+      !Number.isNaN(parsedPos) && parsedPos >= 1
+        ? Math.max(1, Math.min(numberedItems.length, parsedPos))
+        : cp1EditModal.item.seqNumber;
+
+    let nextItems = state.items.map((it) =>
+      it.id === cp1EditModal.item.id
+        ? {
+            ...it,
+            name: cleanName,
+            startCount: clampedCount,
+            itemType: cp1EditModal.itemType,
+          }
+        : it
+    );
+
+    if (targetSeq !== cp1EditModal.item.seqNumber) {
+      nextItems = moveProcessionItemToPosition(nextItems, cp1EditModal.item.id, targetSeq);
+    }
+
+    const parts: string[] = [];
+    if (cleanName !== cp1EditModal.item.name) {
+      parts.push(`renamed "${cp1EditModal.item.name}" → "${cleanName}"`);
+    }
+    if (clampedCount !== cp1EditModal.item.startCount) {
+      parts.push(`baseline ${cp1EditModal.item.startCount} → ${clampedCount}`);
+    }
+    if (targetSeq !== cp1EditModal.item.seqNumber) {
+      parts.push(`position #${cp1EditModal.item.seqNumber} → #${targetSeq}`);
+    }
+    if (cp1EditModal.itemType !== (cp1EditModal.item.itemType ?? 'unit')) {
+      parts.push(`type → ${cp1EditModal.itemType}`);
+    }
+
+    setIsApplyingOrderChange(true);
+    try {
+      await onUpdateProcessionAtCp1({
+        nextItems,
+        syncCp1ItemCount:
+          clampedCount !== cp1EditModal.item.startCount
+            ? { id: cp1EditModal.item.id, count: clampedCount }
+            : undefined,
+        summary:
+          parts.length > 0
+            ? `Edited #${targetSeq} "${cleanName}" (${parts.join(', ')})`
+            : `Updated #${targetSeq} "${cleanName}"`,
+      });
+      setCp1EditModal(null);
+    } finally {
+      setIsApplyingOrderChange(false);
+    }
+  };
+
+  const handleConfirmCp1Delete = async () => {
+    if (!cp1EditModal || !onUpdateProcessionAtCp1) return;
+    setIsApplyingOrderChange(true);
+    try {
+      const nextItems = state.items.filter((it) => it.id !== cp1EditModal.item.id);
+      await onUpdateProcessionAtCp1({
+        nextItems,
+        summary: `Removed #${cp1EditModal.item.seqNumber} "${cp1EditModal.item.name}" from procession list`,
+      });
+      setCp1EditModal(null);
+    } finally {
+      setIsApplyingOrderChange(false);
+    }
   };
 
   const handleConfirmLockCp0 = async () => {
@@ -752,105 +957,150 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
                     </div>
 
                     <div className="divide-y divide-stone-200 dark:divide-slate-800/80">
-                      {sectionItems.map((item, idx) => (
-                        <div
-                          key={item.id}
-                          className="px-2 py-1.5 flex items-center justify-between gap-1.5"
-                        >
-                          <span className="font-mono-num font-bold text-[11px] min-w-[22px] h-[22px] rounded bg-stone-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
-                            {item.seqNumber}
-                          </span>
-                          <input
-                            type="text"
-                            value={item.name}
-                            onChange={(e) => handleUpdateCp0Item(item.id, { name: e.target.value })}
-                            className="flex-1 min-w-0 min-h-[34px] px-2 rounded-md border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524] text-xs font-medium text-slate-900 dark:text-slate-100"
-                          />
-                          <input
-                            type="number"
-                            inputMode="numeric"
-                            min={1}
-                            max={9999}
-                            value={item.startCount}
-                            onChange={(e) => {
-                              const p = parseInt(e.target.value, 10);
-                              handleUpdateCp0Item(item.id, {
-                                startCount: Number.isNaN(p) ? 1 : Math.max(1, Math.min(9999, p)),
-                              });
-                            }}
-                            className="w-12 min-h-[34px] text-center font-mono-num font-bold text-xs rounded-md border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524]"
-                          />
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => handleMoveCp0Item(section.id, item.id, -1)}
-                            aria-label="Move up"
-                            className="min-h-[34px] min-w-[26px] rounded-md border border-stone-200 dark:border-slate-700 disabled:opacity-30 flex items-center justify-center cursor-pointer"
+                      {sectionItems.map((item) => {
+                        const isInst = isInstrumentItem(item);
+                        return (
+                          <div
+                            key={item.id}
+                            className="px-2 py-1.5 flex items-center justify-between gap-1.5"
                           >
-                            <ArrowUp className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === sectionItems.length - 1}
-                            onClick={() => handleMoveCp0Item(section.id, item.id, 1)}
-                            aria-label="Move down"
-                            className="min-h-[34px] min-w-[26px] rounded-md border border-stone-200 dark:border-slate-700 disabled:opacity-30 flex items-center justify-center cursor-pointer"
-                          >
-                            <ArrowDown className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteCp0Item(item.id)}
-                            aria-label="Remove"
-                            className="min-h-[34px] min-w-[26px] rounded-md border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 flex items-center justify-center cursor-pointer"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </div>
-                      ))}
+                            {/* Tappable sequence # button for direct cascading position move */}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setMoveModalTarget({
+                                  mode: 'cp0',
+                                  item,
+                                  targetPosInput: String(item.seqNumber),
+                                })
+                              }
+                              title="Tap to move to another sequence number"
+                              aria-label={`Move #${item.seqNumber} ${item.name}`}
+                              className="font-mono-num font-bold text-[11px] min-w-[34px] min-h-[34px] px-1 rounded-md border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 flex items-center justify-center gap-0.5 shrink-0 active:scale-95 transition-transform cursor-pointer"
+                            >
+                              <span>{item.seqNumber}</span>
+                              <ArrowUpDown className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                            </button>
+
+                            <div className="flex-1 min-w-0 space-y-0.5">
+                              <input
+                                type="text"
+                                value={item.name}
+                                onChange={(e) =>
+                                  handleUpdateCp0Item(item.id, { name: e.target.value })
+                                }
+                                className="w-full min-h-[34px] px-2 rounded-md border border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524] text-xs font-medium text-slate-900 dark:text-slate-100"
+                              />
+                              {isInst && (
+                                <div className="flex items-center gap-1 pl-0.5 text-[10px] font-bold text-indigo-700 dark:text-indigo-300">
+                                  <Music2 className="w-2.5 h-2.5 shrink-0" />
+                                  <span>Instrument · වාද්‍ය භාණ්ඩ</span>
+                                </div>
+                              )}
+                            </div>
+
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min={1}
+                              max={9999}
+                              value={item.startCount}
+                              onChange={(e) => {
+                                const p = parseInt(e.target.value, 10);
+                                handleUpdateCp0Item(item.id, {
+                                  startCount: Number.isNaN(p) ? 1 : Math.max(1, Math.min(9999, p)),
+                                });
+                              }}
+                              className="w-12 min-h-[34px] text-center font-mono-num font-bold text-xs rounded-md border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524]"
+                            />
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCp0Item(item.id)}
+                              aria-label="Remove"
+                              className="min-h-[34px] min-w-[30px] rounded-md border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
 
-                    {/* Add Unit Row (Only before CP 0 lock) */}
-                    <div className="p-2 bg-stone-50 dark:bg-[#0e1524] border-t border-stone-200 dark:border-slate-800 flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={newUnitNames[section.id]}
-                        onChange={(e) =>
-                          setNewUnitNames((prev) => ({ ...prev, [section.id]: e.target.value }))
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            handleAddCp0Item(section.id);
+                    {/* Add Unit or Instrument Row (with optional exact # position for cascading insert) */}
+                    <div className="p-2 bg-stone-50 dark:bg-[#0e1524] border-t border-stone-200 dark:border-slate-800 space-y-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={newUnitNames[section.id]}
+                          onChange={(e) =>
+                            setNewUnitNames((prev) => ({ ...prev, [section.id]: e.target.value }))
                           }
-                        }}
-                        placeholder={`Add unit to ${section.shortName}...`}
-                        className="flex-1 min-w-0 min-h-[36px] px-2.5 rounded-lg border border-stone-300 dark:border-slate-700 bg-white dark:bg-[#141d2f] text-xs text-slate-900 dark:text-slate-100"
-                      />
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        min={1}
-                        max={9999}
-                        value={newUnitCounts[section.id]}
-                        onChange={(e) => {
-                          const p = parseInt(e.target.value, 10);
-                          setNewUnitCounts((prev) => ({
-                            ...prev,
-                            [section.id]: Number.isNaN(p) ? 1 : Math.max(1, Math.min(9999, p)),
-                          }));
-                        }}
-                        className="w-13 min-h-[36px] text-center font-mono-num font-bold text-xs rounded-lg border border-stone-300 dark:border-slate-700 bg-white dark:bg-[#141d2f]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleAddCp0Item(section.id)}
-                        disabled={!newUnitNames[section.id].trim()}
-                        className="min-h-[36px] px-2.5 rounded-lg bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 font-bold text-xs flex items-center gap-0.5 disabled:opacity-40 shrink-0 cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Add</span>
-                      </button>
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddCp0Item(section.id, 'unit');
+                            }
+                          }}
+                          placeholder={`Name / වාද්‍ය භාණ්ඩ (${section.shortName})...`}
+                          className="flex-1 min-w-0 min-h-[38px] px-2.5 rounded-lg border border-stone-300 dark:border-slate-700 bg-white dark:bg-[#141d2f] text-xs text-slate-900 dark:text-slate-100"
+                        />
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={9999}
+                          aria-label="Count"
+                          title="Starting count"
+                          value={newUnitCounts[section.id]}
+                          onChange={(e) => {
+                            const p = parseInt(e.target.value, 10);
+                            setNewUnitCounts((prev) => ({
+                              ...prev,
+                              [section.id]: Number.isNaN(p) ? 1 : Math.max(1, Math.min(9999, p)),
+                            }));
+                          }}
+                          className="w-13 min-h-[38px] text-center font-mono-num font-bold text-xs rounded-lg border border-stone-300 dark:border-slate-700 bg-white dark:bg-[#141d2f]"
+                        />
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={numberedItems.length + 1}
+                          aria-label="Insert at position number"
+                          title="Optional position # (e.g. 15 shifts old 15 to 16)"
+                          placeholder="#Pos"
+                          value={newUnitPositions[section.id]}
+                          onChange={(e) =>
+                            setNewUnitPositions((prev) => ({
+                              ...prev,
+                              [section.id]: e.target.value,
+                            }))
+                          }
+                          className="w-13 min-h-[38px] text-center font-mono-num font-bold text-xs rounded-lg border border-stone-300 dark:border-slate-700 bg-white dark:bg-[#141d2f] placeholder:text-slate-400"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleAddCp0Item(section.id, 'unit')}
+                          disabled={!newUnitNames[section.id].trim()}
+                          className="min-h-[38px] px-2.5 rounded-lg bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 font-bold text-xs flex items-center justify-center gap-1 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5 shrink-0" />
+                          <span>Add Unit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAddCp0Item(section.id, 'instrument')}
+                          disabled={!newUnitNames[section.id].trim()}
+                          className="min-h-[38px] px-2.5 rounded-lg border border-indigo-500/60 bg-indigo-50 dark:bg-indigo-950/45 text-indigo-800 dark:text-indigo-200 font-bold text-xs flex items-center justify-center gap-1 disabled:opacity-40 cursor-pointer"
+                        >
+                          <Music2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>+ Instrument</span>
+                        </button>
+                      </div>
                     </div>
                   </section>
                 );
@@ -894,6 +1144,52 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
       {/* CASE C: LOCKED CP 0 VIEW OR LIVE CP 1–9 TRACKING LIST */}
       {state.cp0Locked && (
         <div className="space-y-2">
+          {/* CP 1 Order Adjustment & Instrument Bar (CP 1 Assigned Team & Secret Admin before CP 1 locks) */}
+          {canManageCp1Order && (
+            <section className="rounded-xl border border-amber-500/50 bg-amber-50/75 dark:bg-amber-950/25 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] font-bold text-amber-900 dark:text-amber-200 leading-snug">
+                  CP 1 Order &amp; List Manager · Tap any <strong>#</strong> to move position or{' '}
+                  <strong>Edit</strong> to adjust (syncs to CP 0 baseline)
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCp1AddModal({
+                      itemType: 'unit',
+                      sectionId: 'dhathu',
+                      name: '',
+                      countInput: '1',
+                      positionInput: '',
+                    })
+                  }
+                  className="min-h-[40px] px-2.5 rounded-lg bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 font-display font-extrabold text-xs flex items-center justify-center gap-1 active:scale-95 transition-transform cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span>Insert Unit</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCp1AddModal({
+                      itemType: 'instrument',
+                      sectionId: 'dhathu',
+                      name: '',
+                      countInput: '1',
+                      positionInput: '',
+                    })
+                  }
+                  className="min-h-[40px] px-2.5 rounded-lg border border-indigo-500/65 bg-indigo-50 dark:bg-indigo-950/55 text-indigo-900 dark:text-indigo-200 font-display font-extrabold text-xs flex items-center justify-center gap-1 active:scale-95 transition-transform cursor-pointer"
+                >
+                  <Music2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>+ Instrument</span>
+                </button>
+              </div>
+            </section>
+          )}
+
           {PROCESSION_SECTIONS.map((section) => {
             const sectionItems = numberedItems.filter((item) => item.sectionId === section.id);
             const filteredItems = sectionItems.filter((item) => {
@@ -984,17 +1280,57 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
                         className={`px-2 py-1.5 transition-colors duration-150 ${rowBgClass}`}
                       >
                         <div className="flex items-center justify-between gap-1.5">
-                          {/* Left: Continuous # + Name + CP 0 Baseline + Status */}
+                          {/* Left: Continuous # + Name + CP 0 Baseline + Instrument Tag + Status */}
                           <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                            <span
-                              className={`font-mono-num font-bold text-[11px] min-w-[24px] h-[24px] px-1 rounded-md flex items-center justify-center shrink-0 ${seqBadgeClass}`}
-                            >
-                              {item.seqNumber}
-                            </span>
+                            {canManageCp1Order ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setMoveModalTarget({
+                                    mode: 'cp1',
+                                    item,
+                                    targetPosInput: String(item.seqNumber),
+                                  })
+                                }
+                                title="Tap to change sequence number"
+                                aria-label={`Move #${item.seqNumber} ${item.name}`}
+                                className={`font-mono-num font-bold text-[11px] min-w-[32px] min-h-[30px] px-1 rounded-md flex items-center justify-center gap-0.5 shrink-0 active:scale-95 transition-transform cursor-pointer ${seqBadgeClass}`}
+                              >
+                                <span>{item.seqNumber}</span>
+                                <ArrowUpDown className="w-2.5 h-2.5 opacity-80 shrink-0" />
+                              </button>
+                            ) : (
+                              <span
+                                className={`font-mono-num font-bold text-[11px] min-w-[24px] h-[24px] px-1 rounded-md flex items-center justify-center shrink-0 ${seqBadgeClass}`}
+                              >
+                                {item.seqNumber}
+                              </span>
+                            )}
 
                             <div className="min-w-0 flex-1">
-                              <div className="font-semibold text-fluid-item text-slate-900 dark:text-slate-50 truncate">
-                                {item.name}
+                              <div className="flex items-center gap-1 min-w-0">
+                                <span className="font-semibold text-fluid-item text-slate-900 dark:text-slate-50 truncate">
+                                  {item.name}
+                                </span>
+                                {canManageCp1Order && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCp1EditModal({
+                                        item,
+                                        name: item.name,
+                                        itemType: item.itemType === 'instrument' ? 'instrument' : 'unit',
+                                        countInput: String(item.startCount),
+                                        positionInput: String(item.seqNumber),
+                                        confirmDelete: false,
+                                      })
+                                    }
+                                    aria-label={`Edit ${item.name}`}
+                                    className="p-1 rounded text-amber-700 dark:text-amber-400 hover:bg-amber-500/15 shrink-0 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
+                                )}
                               </div>
                               <div className="flex items-center gap-1 text-[10px] leading-tight mt-0.5 flex-wrap">
                                 <span className="font-mono-num text-slate-500 dark:text-slate-400">
@@ -1003,6 +1339,13 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
                                     {item.startCount}
                                   </strong>
                                 </span>
+
+                                {isInstrumentItem(item) && (
+                                  <span className="inline-flex items-center gap-0.5 font-bold text-indigo-700 dark:text-indigo-300">
+                                    · <Music2 className="w-2.5 h-2.5 shrink-0" />
+                                    <span>Instrument</span>
+                                  </span>
+                                )}
 
                                 {activeCheckpoint > 0 && displayComparison.status === 'missing' && (
                                   <span className="inline-flex items-center gap-0.5 font-mono-num font-extrabold text-red-700 dark:text-red-300">
@@ -1541,6 +1884,401 @@ export const CheckpointTrackerView: React.FC<CheckpointTrackerViewProps> = ({
               >
                 Apply
               </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* CASCADING POSITION-NUMBER MOVE MODAL (CP 0 & Unlocked CP 1) */}
+      {moveModalTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleConfirmMovePosition}
+            className="w-full max-w-sm rounded-t-2xl sm:rounded-2xl border border-amber-500/60 bg-white dark:bg-[#121a2b] p-4 space-y-3 pb-safe"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-[10.5px] font-bold text-amber-600 dark:text-amber-400">
+                  MOVE SEQUENCE POSITION · CURRENTLY #{moveModalTarget.item.seqNumber}
+                </div>
+                <h2 className="font-display font-extrabold text-sm text-slate-900 dark:text-slate-50">
+                  {moveModalTarget.item.name}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMoveModalTarget(null)}
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-400 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                New Position # (1 to {numberedItems.length})
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={numberedItems.length}
+                autoFocus
+                required
+                value={moveModalTarget.targetPosInput}
+                onChange={(e) =>
+                  setMoveModalTarget((prev) =>
+                    prev ? { ...prev, targetPosInput: e.target.value } : null
+                  )
+                }
+                className="w-full min-h-[48px] text-center font-mono-num font-extrabold text-xl rounded-xl border-2 border-amber-500 bg-stone-50 dark:bg-[#0e1524] text-slate-900 dark:text-white focus:outline-none"
+              />
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Existing items at and below this number automatically shift down (e.g. #15 → #16)
+                with no overwrites.
+                {moveModalTarget.mode === 'cp1' && ' Syncs live to CP 0 baseline.'}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={isApplyingOrderChange}
+                onClick={() => setMoveModalTarget(null)}
+                className="min-h-[44px] rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isApplyingOrderChange}
+                className="min-h-[44px] rounded-xl bg-amber-500 text-slate-950 font-display font-extrabold text-xs cursor-pointer"
+              >
+                {isApplyingOrderChange ? 'Moving...' : 'Move Position'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* CP 1 INSERT UNIT OR INSTRUMENT MODAL (Cascading # Insert + Syncs to CP 0 Baseline) */}
+      {cp1AddModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleConfirmCp1Add}
+            className="w-full max-w-sm rounded-t-2xl sm:rounded-2xl border border-amber-500/60 bg-white dark:bg-[#121a2b] p-4 space-y-3 pb-safe"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-[10.5px] font-bold text-amber-600 dark:text-amber-400">
+                  CP 1 INSERT · SYNCS TO CP 0 BASELINE
+                </div>
+                <h2 className="font-display font-extrabold text-base text-slate-900 dark:text-slate-50 flex items-center gap-1.5">
+                  {cp1AddModal.itemType === 'instrument' && (
+                    <Music2 className="w-4 h-4 text-indigo-500 shrink-0" />
+                  )}
+                  <span>
+                    {cp1AddModal.itemType === 'instrument'
+                      ? 'Add Instrument (වාද්‍ය භාණ්ඩ)'
+                      : 'Insert Procession Unit'}
+                  </span>
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCp1AddModal(null)}
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-400 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Perahera Section
+                </label>
+                <select
+                  value={cp1AddModal.sectionId}
+                  onChange={(e) =>
+                    setCp1AddModal((prev) =>
+                      prev ? { ...prev, sectionId: e.target.value as SectionId } : null
+                    )
+                  }
+                  className="w-full min-h-[42px] px-2.5 rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524] text-xs font-semibold"
+                >
+                  {PROCESSION_SECTIONS.map((sec) => (
+                    <option key={sec.id} value={sec.id}>
+                      {sec.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  {cp1AddModal.itemType === 'instrument'
+                    ? 'Instrument Description (හේවිසි / බෙර / දවුල් / මූලම්)'
+                    : 'Unit Name / Description'}
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  required
+                  maxLength={80}
+                  value={cp1AddModal.name}
+                  onChange={(e) =>
+                    setCp1AddModal((prev) => (prev ? { ...prev, name: e.target.value } : null))
+                  }
+                  placeholder={
+                    cp1AddModal.itemType === 'instrument'
+                      ? 'e.g., හේවිසි / දවුල් / තම්මැට්ටම්'
+                      : 'e.g., වෙස් නැටුම් කණ්ඩායම'
+                  }
+                  className="w-full min-h-[42px] px-3 rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524] text-xs font-semibold"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Count (CP 0 &amp; CP 1)
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={9999}
+                    required
+                    value={cp1AddModal.countInput}
+                    onChange={(e) =>
+                      setCp1AddModal((prev) =>
+                        prev ? { ...prev, countInput: e.target.value } : null
+                      )
+                    }
+                    className="w-full min-h-[42px] text-center font-mono-num font-extrabold text-sm rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Insert at # (Optional)
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={numberedItems.length + 1}
+                    placeholder={`1–${numberedItems.length + 1}`}
+                    value={cp1AddModal.positionInput}
+                    onChange={(e) =>
+                      setCp1AddModal((prev) =>
+                        prev ? { ...prev, positionInput: e.target.value } : null
+                      )
+                    }
+                    className="w-full min-h-[42px] text-center font-mono-num font-extrabold text-sm rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524]"
+                  />
+                </div>
+              </div>
+
+              <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                Leave Position # blank to append to the selected section, or enter e.g.{' '}
+                <strong>15</strong> to insert between #14 &amp; #15 (shifting old #15 → #16).
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={isApplyingOrderChange}
+                onClick={() => setCp1AddModal(null)}
+                className="min-h-[44px] rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isApplyingOrderChange || !cp1AddModal.name.trim()}
+                className="min-h-[44px] rounded-xl bg-amber-500 text-slate-950 font-display font-extrabold text-xs disabled:opacity-40 cursor-pointer"
+              >
+                {isApplyingOrderChange ? 'Saving...' : 'Insert & Sync CP 0'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* CP 1 EDIT ITEM MODAL (Edit Name, Type, Position #, Baseline Count, or Remove -> Syncs CP 0) */}
+      {cp1EditModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleConfirmCp1Edit}
+            className="w-full max-w-sm rounded-t-2xl sm:rounded-2xl border border-amber-500/60 bg-white dark:bg-[#121a2b] p-4 space-y-3 pb-safe"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-[10.5px] font-bold text-amber-600 dark:text-amber-400">
+                  CP 1 EDIT · SYNCS TO CP 0 BASELINE
+                </div>
+                <h2 className="font-display font-extrabold text-base text-slate-900 dark:text-slate-50">
+                  Edit #{cp1EditModal.item.seqNumber}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCp1EditModal(null)}
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-400 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Item Name / Description
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={80}
+                  value={cp1EditModal.name}
+                  onChange={(e) =>
+                    setCp1EditModal((prev) => (prev ? { ...prev, name: e.target.value } : null))
+                  }
+                  className="w-full min-h-[42px] px-3 rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524] text-xs font-semibold"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCp1EditModal((prev) => (prev ? { ...prev, itemType: 'unit' } : null))
+                  }
+                  className={`min-h-[38px] rounded-xl border text-xs font-bold cursor-pointer ${
+                    cp1EditModal.itemType === 'unit'
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-stone-50 dark:bg-[#0e1524] border-stone-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Procession Unit
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCp1EditModal((prev) => (prev ? { ...prev, itemType: 'instrument' } : null))
+                  }
+                  className={`min-h-[38px] rounded-xl border text-xs font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                    cp1EditModal.itemType === 'instrument'
+                      ? 'bg-indigo-600 text-white border-indigo-500'
+                      : 'bg-stone-50 dark:bg-[#0e1524] border-stone-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Music2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Instrument</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Position # (1–{numberedItems.length})
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={numberedItems.length}
+                    required
+                    value={cp1EditModal.positionInput}
+                    onChange={(e) =>
+                      setCp1EditModal((prev) =>
+                        prev ? { ...prev, positionInput: e.target.value } : null
+                      )
+                    }
+                    className="w-full min-h-[42px] text-center font-mono-num font-extrabold text-sm rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    CP 0 Baseline Count
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    max={9999}
+                    required
+                    value={cp1EditModal.countInput}
+                    onChange={(e) =>
+                      setCp1EditModal((prev) =>
+                        prev ? { ...prev, countInput: e.target.value } : null
+                      )
+                    }
+                    className="w-full min-h-[42px] text-center font-mono-num font-extrabold text-sm rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-50 dark:bg-[#0e1524]"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={isApplyingOrderChange}
+                onClick={() => setCp1EditModal(null)}
+                className="min-h-[44px] rounded-xl border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isApplyingOrderChange || !cp1EditModal.name.trim()}
+                className="min-h-[44px] rounded-xl bg-amber-500 text-slate-950 font-display font-extrabold text-xs disabled:opacity-40 cursor-pointer"
+              >
+                {isApplyingOrderChange ? 'Saving...' : 'Save & Sync CP 0'}
+              </button>
+            </div>
+
+            {/* Secondary Delete with inline guard */}
+            <div className="pt-1 border-t border-stone-200 dark:border-slate-800">
+              {!cp1EditModal.confirmDelete ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCp1EditModal((prev) => (prev ? { ...prev, confirmDelete: true } : null))
+                  }
+                  className="w-full min-h-[36px] rounded-lg text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Remove Item from Procession</span>
+                </button>
+              ) : (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-red-600 dark:text-red-400">
+                    Remove from CP 0 &amp; CP 1?
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isApplyingOrderChange}
+                    onClick={handleConfirmCp1Delete}
+                    className="min-h-[34px] px-3 rounded-lg bg-red-600 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Yes, Remove
+                  </button>
+                </div>
+              )}
             </div>
           </form>
         </div>

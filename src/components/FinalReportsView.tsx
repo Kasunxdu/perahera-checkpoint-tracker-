@@ -15,6 +15,7 @@ import {
   Lock,
   ShieldAlert,
   Flag,
+  Music2,
 } from 'lucide-react';
 import {
   ALL_CHECKPOINTS,
@@ -28,10 +29,13 @@ import {
   formatTimeOnly,
   formatVariance,
   getAssignedTeamsForCheckpoint,
+  getCheckpointTimeRange,
   getNumberedProcessionItems,
+  isInstrumentItem,
 } from '../types';
 
 type ReportTab = 'summary' | 'activity';
+type PrintMode = 'final' | 'logs';
 
 interface FinalReportsViewProps {
   state: PeraheraState;
@@ -71,6 +75,8 @@ interface CheckpointSummaryRow {
   totalCount: number;
   netDiffVsCp0: number;
   discrepancies: DiscrepancyEvent[];
+  startTime: string;
+  endTime: string;
   lastUpdatedBy: string;
   lastUpdatedAt: string;
 }
@@ -89,6 +95,7 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
   allowReset = false,
 }) => {
   const [reportTab, setReportTab] = useState<ReportTab>('summary');
+  const [printMode, setPrintMode] = useState<PrintMode>('final');
   const [logCpFilter, setLogCpFilter] = useState<string>('all');
   const [logOnlySpecial, setLogOnlySpecial] = useState<'all' | 'mismatches' | 'admin'>('all');
   const [copiedNotice, setCopiedNotice] = useState(false);
@@ -117,6 +124,8 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
         assignedTeams.length > 0 ? assignedTeams.map((t) => t.teamName).join(', ') : 'Admin';
       const location = cpData?.location || (cp === 0 ? 'Temple Departure (CP 0)' : 'Not set');
 
+      const timeRange = getCheckpointTimeRange(state, cp);
+
       if (cp === 0) {
         return {
           checkpoint: 0,
@@ -129,6 +138,8 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
           totalCount: state.cp0Locked ? cp0Total : 0,
           netDiffVsCp0: 0,
           discrepancies: [],
+          startTime: formatTimeOnly(timeRange.startTime),
+          endTime: formatTimeOnly(timeRange.endTime),
           lastUpdatedBy: state.cp0LockedBy || '—',
           lastUpdatedAt: state.cp0LockedAt ? formatTimeOnly(state.cp0LockedAt) : '—',
         };
@@ -185,6 +196,8 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
         totalCount,
         netDiffVsCp0: countedUnits > 0 ? totalCount - cp0Total : 0,
         discrepancies: cpDiscs,
+        startTime: formatTimeOnly(timeRange.startTime),
+        endTime: formatTimeOnly(timeRange.endTime),
         lastUpdatedBy: cpData?.lastUpdatedBy || '—',
         lastUpdatedAt: cpData?.lastUpdatedAt ? formatTimeOnly(cpData.lastUpdatedAt) : '—',
       };
@@ -211,9 +224,19 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
     });
   }, [state.activityLog, logCpFilter, logOnlySpecial]);
 
-  const handleExportPdf = () => {
+  const handleExportFinalReportPdf = () => {
     if (!isCp9Confirmed) return;
-    window.print();
+    setPrintMode('final');
+    window.setTimeout(() => {
+      window.print();
+    }, 60);
+  };
+
+  const handleExportLogReportPdf = () => {
+    setPrintMode('logs');
+    window.setTimeout(() => {
+      window.print();
+    }, 60);
   };
 
   const handleDownloadCsv = () => {
@@ -224,22 +247,24 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
     if (reportTab === 'summary') {
       filename = `perahera-final-summary-${dateStamp}.csv`;
       const headers = [
-        'Checkpoint',
-        'Location',
-        'Assigned Team(s)',
+        'Check Point',
+        'Team Name',
+        'Location / Place',
+        'Start Time',
+        'End Time',
         'Status',
         'Units Submitted',
         'Total Count',
         'CP 0 Baseline',
         'Net Diff vs CP 0',
         'Detailed Changes (Time · Unit · Change)',
-        'Last Updated By',
-        'Last Updated Time',
       ];
       const rows = summaryRows.map((r) => [
-        r.checkpoint === 0 ? 'CP 0 (Baseline)' : r.checkpoint === 9 ? 'CP 9 (Return)' : `CP ${r.checkpoint}`,
-        r.location,
+        `Check Point ${r.checkpoint}`,
         r.assignedLabel,
+        r.location,
+        r.startTime,
+        r.endTime,
         r.status,
         `${r.countedUnits}/${r.totalUnits}`,
         r.countedUnits > 0 ? r.totalCount : '',
@@ -255,8 +280,6 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
               )
               .join(' | ')
           : 'None',
-        r.lastUpdatedBy,
-        r.lastUpdatedAt,
       ]);
       csvContent = [headers, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\r\n');
     } else {
@@ -413,24 +436,33 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
             </div>
           )}
 
-          {/* Export Buttons */}
-          <div className="grid grid-cols-3 gap-1.5">
+          {/* Dual PDF Export + CSV & Copy Buttons */}
+          <div className="grid grid-cols-2 gap-1.5">
             <button
               type="button"
               disabled={!isCp9Confirmed}
-              onClick={handleExportPdf}
-              className={`min-h-[40px] px-2 rounded-lg font-display font-extrabold text-[11px] flex items-center justify-center gap-1 transition-transform ${
+              onClick={handleExportFinalReportPdf}
+              className={`min-h-[44px] px-2.5 rounded-xl font-display font-extrabold text-xs flex items-center justify-center gap-1.5 transition-transform ${
                 isCp9Confirmed
                   ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer active:scale-95'
                   : 'bg-stone-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-stone-300 dark:border-slate-700 cursor-not-allowed'
               }`}
             >
               {isCp9Confirmed ? (
-                <Printer className="w-3.5 h-3.5 shrink-0" />
+                <Printer className="w-4 h-4 shrink-0" />
               ) : (
                 <Lock className="w-3.5 h-3.5 shrink-0" />
               )}
-              <span>{isCp9Confirmed ? 'Export PDF' : 'PDF Locked'}</span>
+              <span>{isCp9Confirmed ? 'Final Report PDF' : 'Final PDF Locked'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportLogReportPdf}
+              className="min-h-[44px] px-2.5 rounded-xl border border-amber-500/60 bg-amber-500/15 hover:bg-amber-500/25 text-amber-900 dark:text-amber-200 font-display font-extrabold text-xs flex items-center justify-center gap-1.5 active:scale-95 transition-transform cursor-pointer"
+            >
+              <ScrollText className="w-4 h-4 shrink-0" />
+              <span>Log Report PDF</span>
             </button>
 
             <button
@@ -439,7 +471,7 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
               className="min-h-[40px] px-2 rounded-lg border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-[#1a253a] text-slate-900 dark:text-slate-100 font-bold text-[11px] flex items-center justify-center gap-1 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span>CSV</span>
+              <span>Download CSV</span>
             </button>
 
             <button
@@ -455,7 +487,7 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
               ) : (
                 <>
                   <Copy className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                  <span>Copy</span>
+                  <span>Copy Summary</span>
                 </>
               )}
             </button>
@@ -600,7 +632,7 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="font-mono-num font-extrabold text-xs text-slate-900 dark:text-slate-50 shrink-0">
-                            CP {row.checkpoint}
+                            Check Point {row.checkpoint}
                           </span>
                           <span className="text-[10.5px] text-amber-700 dark:text-amber-400 truncate flex items-center gap-0.5">
                             <MapPin className="w-3 h-3 shrink-0" />
@@ -615,9 +647,9 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
                         </span>
                       </div>
 
-                      <div className="flex items-center justify-between text-[10.5px] text-slate-600 dark:text-slate-300">
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10.5px] text-slate-600 dark:text-slate-300">
                         <span className="font-mono-num">
-                          {row.countedUnits}/{row.totalUnits}u · Total:{' '}
+                          {row.assignedLabel} · {row.countedUnits}/{row.totalUnits}u · Total:{' '}
                           <strong className="text-slate-900 dark:text-white">
                             {row.countedUnits > 0 ? row.totalCount : '—'}
                           </strong>
@@ -633,8 +665,8 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
                             </strong>
                           )}
                         </span>
-                        <span className="truncate max-w-[140px]">
-                          {row.lastUpdatedBy} · {row.lastUpdatedAt}
+                        <span className="font-mono-num text-[10px] text-slate-500 dark:text-slate-400">
+                          Start: {row.startTime} · End: {row.endTime}
                         </span>
                       </div>
                     </div>
@@ -771,254 +803,323 @@ export const FinalReportsView: React.FC<FinalReportsViewProps> = ({
       </div>
 
       {/* ===================================================================== */}
-      {/* DEDICATED COLOURFUL CHROME MOBILE PRINT-TO-PDF FINAL REPORT LAYOUT    */}
-      {/* Shown exclusively when printing/saving as PDF after CP 9 confirmation */}
+      {/* DEDICATED A4 LANDSCAPE PRINT-TO-PDF OUTPUT                            */}
+      {/* Mode 1 ('final'): Official Final Report (Check Point 0–9 Details +    */}
+      {/*                   Large Elder-Friendly Colour Matrix, ZERO logs)      */}
+      {/* Mode 2 ('logs'):  Separate Log Report (Mismatch Timeline + Audit Log) */}
       {/* ===================================================================== */}
-      <div className="hidden print-only space-y-4 text-slate-900">
-        {/* Colourful Report Header */}
-        <div
-          className="rounded-lg p-3 border"
-          style={{ backgroundColor: '#0f172a', color: '#ffffff', borderColor: '#0f172a' }}
-        >
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-[10px] font-bold uppercase tracking-wider" style={{ color: '#fbbf24' }}>
-                Perahera Checkpoint Tracker · Official Final Report
+      {printMode === 'final' ? (
+        <div className="hidden print-only space-y-5 text-slate-950">
+          {/* High-Contrast Ceremonial Header */}
+          <div
+            className="rounded-lg px-4 py-3 border"
+            style={{ backgroundColor: '#0f172a', color: '#ffffff', borderColor: '#0f172a' }}
+          >
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div
+                  className="font-bold uppercase tracking-wider"
+                  style={{ color: '#fbbf24', fontSize: '10.5pt' }}
+                >
+                  හැඳල මහ පෙරහැර - 2026 · Official Final Report
+                </div>
+                <h1 className="font-display font-extrabold" style={{ fontSize: '18pt', lineHeight: 1.2 }}>
+                  {state.eventTitle}
+                </h1>
               </div>
-              <h1 className="font-display font-extrabold text-lg">{state.eventTitle}</h1>
-            </div>
-            <div className="text-right text-[10px] font-mono-num">
-              <div>CP 0 Baseline: {numberedItems.length} units ({cp0Total})</div>
-              <div>CP 9 Return Confirmed: {formatDateTime(cp9Data?.finalizedAt)}</div>
-              <div>Confirmed By: {cp9Data?.finalizedBy || '—'}</div>
+              <div className="text-right font-mono-num" style={{ fontSize: '11pt', lineHeight: 1.4 }}>
+                <div>
+                  <strong>Check Point 0 Baseline:</strong> {numberedItems.length} items ({cp0Total})
+                </div>
+                <div>
+                  <strong>Check Point 9 Confirmed:</strong> {formatDateTime(cp9Data?.finalizedAt)}
+                </div>
+                <div>
+                  <strong>Confirmed By:</strong> {cp9Data?.finalizedBy || '—'}
+                </div>
+              </div>
             </div>
           </div>
-        </div>
 
-        {/* 1. Short Summary Table Across CP 0–9 */}
-        <div>
-          <h2 className="font-display font-extrabold text-sm mb-1.5">
-            1. Short Summary Table (Checkpoints 0–9)
-          </h2>
-          <table className="w-full text-[9.5px] border-collapse">
-            <thead>
-              <tr style={{ backgroundColor: '#e2e8f0', color: '#0f172a' }}>
-                <th className="text-left">Checkpoint</th>
-                <th className="text-left">Location</th>
-                <th className="text-left">Status</th>
-                <th className="text-right">Units</th>
-                <th className="text-right">Total</th>
-                <th className="text-right">Diff vs CP 0</th>
-                <th className="text-left">Last Updated By</th>
-              </tr>
-            </thead>
-            <tbody>
-              {summaryRows.map((row) => {
-                const hasChanges = row.discrepancies.length > 0;
-                const statusBg = hasChanges
-                  ? row.netDiffVsCp0 > 0
-                    ? '#fef08a'
-                    : '#fecaca'
-                  : row.status.includes('Matched') || row.status === 'Locked Baseline'
-                  ? '#bbf7d0'
-                  : '#f8fafc';
-                return (
-                  <tr key={row.checkpoint}>
-                    <td className="font-mono-num font-bold">
-                      CP {row.checkpoint}
-                      {row.checkpoint === 0 ? ' (Base)' : row.checkpoint === 9 ? ' (Return)' : ''}
-                    </td>
-                    <td>{row.location}</td>
-                    <td className="font-bold" style={{ backgroundColor: statusBg }}>
-                      {row.status}
-                    </td>
-                    <td className="text-right font-mono-num">
-                      {row.countedUnits}/{row.totalUnits}
-                    </td>
-                    <td className="text-right font-mono-num font-bold">
-                      {row.countedUnits > 0 ? row.totalCount : '—'}
-                    </td>
-                    <td className="text-right font-mono-num font-bold">
-                      {row.countedUnits > 0 ? formatVariance(row.netDiffVsCp0) : '—'}
-                    </td>
-                    <td>
-                      {row.lastUpdatedBy} ({row.lastUpdatedAt})
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-
-        {/* 2. Colour-Highlighted Procession Sections Matrix (CP 0–9) */}
-        <div>
-          <h2 className="font-display font-extrabold text-sm mb-1.5">
-            2. Full Procession Count Matrix (4 Sections · Green = Match, Red = Less, Yellow = More)
-          </h2>
-          <table className="w-full text-[8.5px] border-collapse">
-            <thead>
-              <tr style={{ backgroundColor: '#e2e8f0', color: '#0f172a' }}>
-                <th className="text-left">#</th>
-                <th className="text-left">Unit Name</th>
-                {ALL_CHECKPOINTS.map((cp) => (
-                  <th key={cp} className="text-center font-mono-num">
-                    CP{cp}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {PROCESSION_SECTIONS.map((section) => {
-                const secItems = numberedItems.filter((i) => i.sectionId === section.id);
-                if (secItems.length === 0) return null;
-                return (
-                  <React.Fragment key={section.id}>
-                    <tr>
-                      <td
-                        colSpan={12}
-                        className="font-display font-extrabold text-[10px]"
-                        style={section.printBannerStyle}
-                      >
-                        {section.name}
-                      </td>
-                    </tr>
-                    {secItems.map((item) => (
-                      <tr key={item.id}>
-                        <td className="font-mono-num font-bold">{item.seqNumber}</td>
-                        <td className="font-medium">{item.name}</td>
-                        {ALL_CHECKPOINTS.map((cp) => {
-                          if (cp === 0) {
-                            return (
-                              <td
-                                key={cp}
-                                className="text-center font-mono-num font-bold"
-                                style={{ backgroundColor: '#fef3c7' }}
-                              >
-                                {item.startCount}
-                              </td>
-                            );
-                          }
-                          const cmp = compareCheckpointItem(state, cp, item);
-                          const cellStyle =
-                            cmp.status === 'missing'
-                              ? { backgroundColor: '#fecaca', color: '#7f1d1d' }
-                              : cmp.status === 'extra'
-                              ? { backgroundColor: '#fef08a', color: '#713f12' }
-                              : cmp.status === 'matched'
-                              ? { backgroundColor: '#bbf7d0', color: '#14532d' }
-                              : {};
-                          return (
-                            <td
-                              key={cp}
-                              className="text-center font-mono-num font-bold"
-                              style={cellStyle}
-                            >
-                              {cmp.currentCount === null ? '—' : cmp.currentCount}
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    ))}
-                  </React.Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-
-        {/* 3. Detailed Mismatch Timeline & Entry Times */}
-        <div className="print-break-inside-avoid">
-          <h2 className="font-display font-extrabold text-sm mb-1.5">
-            3. Detailed Mismatch Timeline &amp; Entry Times ({allDiscrepancies.length})
-          </h2>
-          {allDiscrepancies.length === 0 ? (
-            <p className="text-xs">All submitted counts matched the CP 0 baseline.</p>
-          ) : (
-            <table className="w-full text-[9px] border-collapse">
+          {/* 1. Check Point Details Summary (Check Point 0 through Check Point 9) */}
+          <div className="print-break-inside-avoid">
+            <h2 className="font-display font-extrabold mb-2" style={{ fontSize: '13.5pt' }}>
+              1. Check Point Details (Check Point 0 – Check Point 9)
+            </h2>
+            <table className="w-full border-collapse" style={{ fontSize: '11pt' }}>
               <thead>
                 <tr style={{ backgroundColor: '#e2e8f0', color: '#0f172a' }}>
-                  <th className="text-left">Entry Time</th>
-                  <th className="text-left">CP &amp; Location</th>
-                  <th className="text-left">Unit</th>
-                  <th className="text-right">CP 0</th>
-                  <th className="text-right">Entered</th>
-                  <th className="text-left">Change</th>
-                  <th className="text-left">Submitted By</th>
+                  <th className="text-left font-extrabold">Check Point</th>
+                  <th className="text-left font-extrabold">Team Name</th>
+                  <th className="text-left font-extrabold">Location / Place</th>
+                  <th className="text-center font-extrabold">Start Time</th>
+                  <th className="text-center font-extrabold">End Time</th>
+                  <th className="text-right font-extrabold">Total Count</th>
                 </tr>
               </thead>
               <tbody>
-                {allDiscrepancies.map((d, i) => {
-                  const isDecrease = d.variance < 0;
+                {summaryRows.map((row) => (
+                  <tr key={row.checkpoint}>
+                    <td className="font-display font-extrabold whitespace-nowrap">
+                      Check Point {row.checkpoint}
+                    </td>
+                    <td className="font-semibold">{row.assignedLabel}</td>
+                    <td className="font-semibold">{row.location}</td>
+                    <td className="text-center font-mono-num font-bold whitespace-nowrap">
+                      {row.startTime}
+                    </td>
+                    <td className="text-center font-mono-num font-bold whitespace-nowrap">
+                      {row.endTime}
+                    </td>
+                    <td className="text-right font-mono-num font-extrabold whitespace-nowrap">
+                      {row.countedUnits > 0 ? row.totalCount : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 2. Large-Font A4 Landscape Colour-Coded Procession Matrix */}
+          <div className="print-page-break">
+            <div className="flex items-center justify-between gap-4 mb-2">
+              <h2 className="font-display font-extrabold" style={{ fontSize: '13.5pt' }}>
+                2. Procession Count Matrix (Check Point 0 – Check Point 9)
+              </h2>
+              <div className="flex items-center gap-3 font-bold" style={{ fontSize: '10pt' }}>
+                <span style={{ backgroundColor: '#bbf7d0', color: '#14532d', padding: '2px 7px' }}>
+                  Green = Match
+                </span>
+                <span style={{ backgroundColor: '#fecaca', color: '#7f1d1d', padding: '2px 7px' }}>
+                  Red = Less
+                </span>
+                <span style={{ backgroundColor: '#fef08a', color: '#713f12', padding: '2px 7px' }}>
+                  Yellow = More
+                </span>
+              </div>
+            </div>
+
+            <table className="w-full border-collapse" style={{ fontSize: '11.5pt' }}>
+              <thead>
+                <tr style={{ backgroundColor: '#e2e8f0', color: '#0f172a' }}>
+                  <th className="text-center font-extrabold" style={{ width: '34px' }}>
+                    #
+                  </th>
+                  <th className="text-left font-extrabold" style={{ minWidth: '210px' }}>
+                    Procession Unit / Instrument
+                  </th>
+                  {ALL_CHECKPOINTS.map((cp) => (
+                    <th
+                      key={cp}
+                      className="text-center font-display font-extrabold"
+                      style={{ fontSize: '10pt', lineHeight: 1.15, width: '64px' }}
+                    >
+                      Check Point {cp}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {PROCESSION_SECTIONS.map((section) => {
+                  const secItems = numberedItems.filter((i) => i.sectionId === section.id);
+                  if (secItems.length === 0) return null;
+                  return (
+                    <React.Fragment key={section.id}>
+                      <tr>
+                        <td
+                          colSpan={12}
+                          className="font-display font-extrabold"
+                          style={{
+                            ...section.printBannerStyle,
+                            fontSize: '13pt',
+                            padding: '6px 10px',
+                          }}
+                        >
+                          {section.name}
+                        </td>
+                      </tr>
+                      {secItems.map((item) => (
+                        <tr key={item.id}>
+                          <td
+                            className="text-center font-mono-num font-extrabold"
+                            style={{ fontSize: '11.5pt' }}
+                          >
+                            {item.seqNumber}
+                          </td>
+                          <td className="font-bold" style={{ fontSize: '11.5pt' }}>
+                            <span>{item.name}</span>
+                            {isInstrumentItem(item) && (
+                              <span
+                                className="inline-flex items-center gap-0.5 ml-2 font-bold"
+                                style={{ color: '#3730a3', fontSize: '9.5pt' }}
+                              >
+                                <Music2 className="w-3 h-3 inline" /> Instrument
+                              </span>
+                            )}
+                          </td>
+                          {ALL_CHECKPOINTS.map((cp) => {
+                            if (cp === 0) {
+                              return (
+                                <td
+                                  key={cp}
+                                  className="text-center font-mono-num font-extrabold"
+                                  style={{ backgroundColor: '#fef3c7', fontSize: '12.5pt' }}
+                                >
+                                  {item.startCount}
+                                </td>
+                              );
+                            }
+                            const cmp = compareCheckpointItem(state, cp, item);
+                            const cellStyle =
+                              cmp.status === 'missing'
+                                ? { backgroundColor: '#fecaca', color: '#7f1d1d', fontSize: '12.5pt' }
+                                : cmp.status === 'extra'
+                                ? { backgroundColor: '#fef08a', color: '#713f12', fontSize: '12.5pt' }
+                                : cmp.status === 'matched'
+                                ? { backgroundColor: '#bbf7d0', color: '#14532d', fontSize: '12.5pt' }
+                                : { fontSize: '12pt', color: '#64748b' };
+                            return (
+                              <td
+                                key={cp}
+                                className="text-center font-mono-num font-extrabold"
+                                style={cellStyle}
+                              >
+                                {cmp.currentCount === null ? '—' : cmp.currentCount}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        /* SEPARATE LOG REPORT PDF (Mismatch Timeline + Full Activity & Admin Audit Trail) */
+        <div className="hidden print-only space-y-5 text-slate-950">
+          <div
+            className="rounded-lg px-4 py-3 border"
+            style={{ backgroundColor: '#0f172a', color: '#ffffff', borderColor: '#0f172a' }}
+          >
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div
+                  className="font-bold uppercase tracking-wider"
+                  style={{ color: '#fbbf24', fontSize: '10.5pt' }}
+                >
+                  හැඳල මහ පෙරහැර - 2026 · Separate Log &amp; Audit Report
+                </div>
+                <h1 className="font-display font-extrabold" style={{ fontSize: '17pt', lineHeight: 1.2 }}>
+                  {state.eventTitle} — Activity &amp; Mismatch Log
+                </h1>
+              </div>
+              <div className="text-right font-mono-num" style={{ fontSize: '10.5pt', lineHeight: 1.4 }}>
+                <div>Mismatches Recorded: {allDiscrepancies.length}</div>
+                <div>Total Audit Entries: {state.activityLog.length}</div>
+                <div>Generated: {formatDateTime(new Date().toISOString())}</div>
+              </div>
+            </div>
+          </div>
+
+          {/* 1. Detailed Mismatch Timeline */}
+          <div className="print-break-inside-avoid">
+            <h2 className="font-display font-extrabold mb-2" style={{ fontSize: '13pt' }}>
+              1. Detailed Mismatch Timeline &amp; Entry Times ({allDiscrepancies.length})
+            </h2>
+            {allDiscrepancies.length === 0 ? (
+              <p style={{ fontSize: '11pt' }}>All submitted counts matched the Check Point 0 baseline.</p>
+            ) : (
+              <table className="w-full border-collapse" style={{ fontSize: '10.5pt' }}>
+                <thead>
+                  <tr style={{ backgroundColor: '#e2e8f0', color: '#0f172a' }}>
+                    <th className="text-left font-extrabold">Entry Time</th>
+                    <th className="text-left font-extrabold">Check Point &amp; Location</th>
+                    <th className="text-left font-extrabold">Unit / Instrument</th>
+                    <th className="text-right font-extrabold">Check Point 0</th>
+                    <th className="text-right font-extrabold">Entered</th>
+                    <th className="text-left font-extrabold">Change</th>
+                    <th className="text-left font-extrabold">Submitted By</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {allDiscrepancies.map((d, i) => {
+                    const isDecrease = d.variance < 0;
+                    return (
+                      <tr
+                        key={i}
+                        style={{
+                          backgroundColor: isDecrease ? '#fee2e2' : '#fef9c3',
+                        }}
+                      >
+                        <td className="font-mono-num whitespace-nowrap">
+                          {formatDateTime(d.submittedAt)}
+                        </td>
+                        <td className="font-semibold">
+                          Check Point {d.checkpoint} · {d.location}
+                        </td>
+                        <td className="font-bold">
+                          #{d.seqNumber} {d.itemName}
+                        </td>
+                        <td className="text-right font-mono-num font-bold">{d.lockedCount}</td>
+                        <td className="text-right font-mono-num font-extrabold">{d.enteredCount}</td>
+                        <td className="font-bold">{describeVariance(d.variance)}</td>
+                        <td>{d.submittedBy}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {/* 2. Full Activity Log & Admin Override Audit Trail */}
+          <div>
+            <h2 className="font-display font-extrabold mb-2" style={{ fontSize: '13pt' }}>
+              2. Full Activity Log &amp; Admin Audit Trail ({state.activityLog.length} entries)
+            </h2>
+            <table className="w-full border-collapse" style={{ fontSize: '10pt' }}>
+              <thead>
+                <tr style={{ backgroundColor: '#e2e8f0', color: '#0f172a' }}>
+                  <th className="text-left font-extrabold">#</th>
+                  <th className="text-left font-extrabold">Timestamp</th>
+                  <th className="text-left font-extrabold">Check Point / Location</th>
+                  <th className="text-left font-extrabold">Actor</th>
+                  <th className="text-left font-extrabold">Event Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                {state.activityLog.map((log, idx) => {
+                  const isHighlighted =
+                    log.actionType === 'ADMIN_OVERRIDE_ITEM' ||
+                    log.actionType === 'ADMIN_UNLOCK_CHECKPOINT' ||
+                    log.actionType === 'ADMIN_EVENT_RESET' ||
+                    log.actionType === 'CP1_LIST_UPDATED';
                   return (
                     <tr
-                      key={i}
-                      style={{
-                        backgroundColor: isDecrease ? '#fee2e2' : '#fef9c3',
-                      }}
+                      key={log.id}
+                      style={isHighlighted ? { backgroundColor: '#fef3c7' } : undefined}
                     >
-                      <td className="font-mono-num">{formatDateTime(d.submittedAt)}</td>
-                      <td>
-                        CP {d.checkpoint} · {d.location}
+                      <td className="font-mono-num font-bold">{idx + 1}</td>
+                      <td className="font-mono-num whitespace-nowrap">
+                        {formatDateTime(log.timestamp)}
                       </td>
-                      <td className="font-bold">
-                        #{d.seqNumber} {d.itemName}
+                      <td className="font-semibold">
+                        {log.checkpoint === null ? 'System' : `Check Point ${log.checkpoint}`}
+                        {log.location ? ` · ${log.location}` : ''}
                       </td>
-                      <td className="text-right font-mono-num">{d.lockedCount}</td>
-                      <td className="text-right font-mono-num font-bold">{d.enteredCount}</td>
-                      <td className="font-bold">{describeVariance(d.variance)}</td>
-                      <td>{d.submittedBy}</td>
+                      <td className="font-bold">{log.actorName}</td>
+                      <td>{log.summary}</td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
-          )}
+          </div>
         </div>
-
-        {/* 4. Full Activity Log & Admin Override Audit Trail */}
-        <div>
-          <h2 className="font-display font-extrabold text-sm mb-1.5">
-            4. Full Activity Log &amp; Admin Audit Trail ({state.activityLog.length} entries)
-          </h2>
-          <table className="w-full text-[8.5px] border-collapse">
-            <thead>
-              <tr style={{ backgroundColor: '#e2e8f0', color: '#0f172a' }}>
-                <th className="text-left">#</th>
-                <th className="text-left">Timestamp</th>
-                <th className="text-left">CP / Location</th>
-                <th className="text-left">Actor</th>
-                <th className="text-left">Event Details</th>
-              </tr>
-            </thead>
-            <tbody>
-              {state.activityLog.map((log, idx) => {
-                const isAdminOverride =
-                  log.actionType === 'ADMIN_OVERRIDE_ITEM' ||
-                  log.actionType === 'ADMIN_UNLOCK_CHECKPOINT' ||
-                  log.actionType === 'ADMIN_EVENT_RESET';
-                return (
-                  <tr
-                    key={log.id}
-                    style={isAdminOverride ? { backgroundColor: '#fef3c7' } : undefined}
-                  >
-                    <td className="font-mono-num">{idx + 1}</td>
-                    <td className="font-mono-num whitespace-nowrap">
-                      {formatDateTime(log.timestamp)}
-                    </td>
-                    <td>
-                      {log.checkpoint === null ? 'System' : `CP ${log.checkpoint}`}
-                      {log.location ? ` · ${log.location}` : ''}
-                    </td>
-                    <td className="font-bold">{log.actorName}</td>
-                    <td>{log.summary}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      )}
 
       {/* Admin-Only Reset Confirmation Modal */}
       {showResetModal && allowReset && (

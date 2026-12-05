@@ -252,6 +252,7 @@ export function normalizePeraheraState(
           lastUpdatedBy: incoming.lastUpdatedBy ?? null,
           lastUpdatedTeamId: incoming.lastUpdatedTeamId ?? null,
           lastUpdatedAt: incoming.lastUpdatedAt ?? null,
+          firstEntryAt: incoming.firstEntryAt ?? null,
           isFinalized: Boolean(incoming.isFinalized),
           finalizedBy: incoming.finalizedBy ?? null,
           finalizedAt: incoming.finalizedAt ?? null,
@@ -261,11 +262,15 @@ export function normalizePeraheraState(
   }
 
   const rawItems = raw.items;
-  const items: PeraheraState['items'] = Array.isArray(rawItems)
+  const itemsRawArr: PeraheraState['items'] = Array.isArray(rawItems)
     ? rawItems
     : rawItems && typeof rawItems === 'object'
     ? (Object.values(rawItems) as PeraheraState['items'])
     : [];
+  const items: PeraheraState['items'] = itemsRawArr.map((it) => ({
+    ...it,
+    itemType: it.itemType === 'instrument' ? 'instrument' : 'unit',
+  }));
 
   const rawLog = raw.activityLog;
   const activityLog: ActivityLogEntry[] = Array.isArray(rawLog)

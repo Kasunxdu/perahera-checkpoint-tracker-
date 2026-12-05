@@ -81,6 +81,8 @@ export type AuthSession =
       loggedInAt: string;
     };
 
+export type ProcessionItemType = 'unit' | 'instrument';
+
 export interface ProcessionItem {
   id: string;
   sectionId: SectionId;
@@ -88,11 +90,17 @@ export interface ProcessionItem {
   /** Locked Checkpoint 0 baseline amount — all CP 1–9 compare against this */
   startCount: number;
   order: number;
+  /** 'unit' (default) or 'instrument' (වාද්‍ය භාණ්ඩ) */
+  itemType?: ProcessionItemType;
 }
 
 export interface NumberedProcessionItem extends ProcessionItem {
   /** Continuous sequential number (1, 2, 3...) skipping all 4 section banners */
   seqNumber: number;
+}
+
+export function isInstrumentItem(item: Pick<ProcessionItem, 'itemType'>): boolean {
+  return item.itemType === 'instrument';
 }
 
 /** GPS-ready location coordinates (null during manual entry; ready for future Geolocation) */
@@ -127,6 +135,8 @@ export interface CheckpointData {
   lastUpdatedBy: string | null;
   lastUpdatedTeamId: string | null;
   lastUpdatedAt: string | null;
+  /** Timestamp of the very first submitted entry at this checkpoint */
+  firstEntryAt?: string | null;
   /** Checkpoint-level final confirmation lock (CP 9 finalized unlocks PDF export) */
   isFinalized: boolean;
   finalizedBy: string | null;
@@ -135,6 +145,7 @@ export interface CheckpointData {
 
 export type ActivityActionType =
   | 'CP0_LOCKED'
+  | 'CP1_LIST_UPDATED'
   | 'TEAM_LOGIN'
   | 'LOCATION_CONFIRMED'
   | 'ITEM_SUBMITTED'
@@ -274,6 +285,118 @@ export function getNumberedProcessionItems(items: ProcessionItem[]): NumberedPro
 }
 
 /**
+ * Reassigns clean sequential order indices (0, 1, 2...) within each Perahera section
+ * while preserving the exact relative ordering passed in.
+ */
+export function reindexProcessionItems(orderedItems: ProcessionItem[]): ProcessionItem[] {
+  const result: ProcessionItem[] = [];
+  for (const section of PROCESSION_SECTIONS) {
+    const sectionItems = orderedItems.filter((item) => item.sectionId === section.id);
+    sectionItems.forEach((item, idx) => {
+      result.push({
+        id: item.id,
+        sectionId: item.sectionId,
+        name: item.name,
+        startCount: item.startCount,
+        order: idx,
+        itemType: item.itemType === 'instrument' ? 'instrument' : 'unit',
+      });
+    });
+  }
+  return result;
+}
+
+/**
+ * Inserts a new procession item (unit or instrument) at a specific 1-based global sequence number
+ * (cascading all existing items from targetSeqNumber downward: 15 -> 16, 16 -> 17, ...)
+ * without overwriting any existing item. If targetSeqNumber is null/undefined, appends to newItem.sectionId.
+ */
+export function insertProcessionItemAtPosition(
+  items: ProcessionItem[],
+  newItem: Omit<ProcessionItem, 'order'>,
+  targetSeqNumber?: number | null
+): ProcessionItem[] {
+  const flattened: ProcessionItem[] = getNumberedProcessionItems(items).map(
+    ({ seqNumber: _seq, ...rest }) => rest
+  );
+
+  if (
+    targetSeqNumber === null ||
+    targetSeqNumber === undefined ||
+    Number.isNaN(targetSeqNumber)
+  ) {
+    const created: ProcessionItem = {
+      ...newItem,
+      order: flattened.length,
+      itemType: newItem.itemType === 'instrument' ? 'instrument' : 'unit',
+    };
+    return reindexProcessionItems([...flattened, created]);
+  }
+
+  const targetIdx = Math.max(0, Math.min(flattened.length, Math.floor(targetSeqNumber) - 1));
+  let resolvedSectionId: SectionId = newItem.sectionId;
+
+  if (flattened.length > 0) {
+    const prevItem = targetIdx > 0 ? flattened[targetIdx - 1] : null;
+    const nextItem = targetIdx < flattened.length ? flattened[targetIdx] : null;
+    const matchesBoundary =
+      prevItem?.sectionId === newItem.sectionId || nextItem?.sectionId === newItem.sectionId;
+
+    if (!matchesBoundary) {
+      if (nextItem) {
+        resolvedSectionId = nextItem.sectionId;
+      } else if (prevItem) {
+        resolvedSectionId = prevItem.sectionId;
+      }
+    }
+  }
+
+  const created: ProcessionItem = {
+    ...newItem,
+    sectionId: resolvedSectionId,
+    order: targetIdx,
+    itemType: newItem.itemType === 'instrument' ? 'instrument' : 'unit',
+  };
+
+  const nextList = [...flattened];
+  nextList.splice(targetIdx, 0, created);
+  return reindexProcessionItems(nextList);
+}
+
+/**
+ * Moves an existing item to an exact 1-based global sequence number,
+ * cascading displaced items cleanly without overwriting any entry.
+ */
+export function moveProcessionItemToPosition(
+  items: ProcessionItem[],
+  itemId: string,
+  targetSeqNumber: number
+): ProcessionItem[] {
+  const flattened: ProcessionItem[] = getNumberedProcessionItems(items).map(
+    ({ seqNumber: _seq, ...rest }) => rest
+  );
+  const currentIdx = flattened.findIndex((i) => i.id === itemId);
+  if (currentIdx < 0 || flattened.length <= 1) return flattened;
+
+  const targetIdx = Math.max(
+    0,
+    Math.min(flattened.length - 1, Math.floor(targetSeqNumber) - 1)
+  );
+  if (targetIdx === currentIdx) return flattened;
+
+  const occupant = flattened[targetIdx];
+  const nextList = [...flattened];
+  const [moved] = nextList.splice(currentIdx, 1);
+  const updatedMoved: ProcessionItem = {
+    ...moved,
+    sectionId: occupant.sectionId,
+  };
+  nextList.splice(targetIdx, 0, updatedMoved);
+
+  return reindexProcessionItems(nextList);
+}
+
+/**
  * ALWAYS compares directly against Checkpoint 0 baseline (`startCount`):
  *  - Lower than CP 0  -> 'missing' (Red)
  *  - Higher than CP 0 -> 'extra'   (Yellow)
@@ -345,10 +468,59 @@ export function createEmptyCheckpointData(defaultLocation = ''): CheckpointData 
     lastUpdatedBy: null,
     lastUpdatedTeamId: null,
     lastUpdatedAt: null,
+    firstEntryAt: null,
     isFinalized: false,
     finalizedBy: null,
     finalizedAt: null,
   };
+}
+
+/**
+ * Returns the Start Time (first submitted entry) and End Time (last entry / final confirmation)
+ * for any checkpoint 0..9, with graceful fallback to activity logs for legacy records.
+ */
+export function getCheckpointTimeRange(
+  state: PeraheraState,
+  cp: CheckpointNumber
+): { startTime: string | null; endTime: string | null } {
+  const cpData = state.checkpoints[String(cp)];
+  const timestamps: string[] = [];
+
+  if (cpData?.firstEntryAt) {
+    timestamps.push(cpData.firstEntryAt);
+  }
+  if (cpData?.submittedItems) {
+    for (const rec of Object.values(cpData.submittedItems)) {
+      if (rec?.submittedAt) timestamps.push(rec.submittedAt);
+    }
+  }
+
+  for (const log of state.activityLog) {
+    if (log.checkpoint === cp && log.timestamp) {
+      if (
+        log.actionType === 'ITEM_SUBMITTED' ||
+        log.actionType === 'CP0_LOCKED' ||
+        log.actionType === 'CP1_LIST_UPDATED'
+      ) {
+        timestamps.push(log.timestamp);
+      }
+    }
+  }
+
+  const validSorted = timestamps
+    .filter((ts) => !Number.isNaN(new Date(ts).getTime()))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  if (cp === 0) {
+    const startTime = validSorted[0] ?? state.cp0LockedAt ?? null;
+    const endTime = state.cp0LockedAt ?? cpData?.finalizedAt ?? cpData?.lastUpdatedAt ?? validSorted[validSorted.length - 1] ?? null;
+    return { startTime, endTime };
+  }
+
+  const startTime = validSorted[0] ?? null;
+  const latestEntry = validSorted[validSorted.length - 1] ?? cpData?.lastUpdatedAt ?? null;
+  const endTime = cpData?.finalizedAt ?? latestEntry;
+  return { startTime, endTime };
 }
 
 export function createEmptyCheckpoints(): Record<string, CheckpointData> {

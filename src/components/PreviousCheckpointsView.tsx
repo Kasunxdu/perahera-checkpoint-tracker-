@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   MapPin,
   Lock,
+  Music2,
 } from 'lucide-react';
 import {
   CheckpointNumber,
@@ -18,6 +19,7 @@ import {
   formatTimeOnly,
   formatVariance,
   getNumberedProcessionItems,
+  isInstrumentItem,
 } from '../types';
 
 interface PreviousCheckpointsViewProps {
@@ -227,13 +229,19 @@ export const PreviousCheckpointsView: React.FC<PreviousCheckpointsViewProps> = (
                 <div className="divide-y divide-stone-200 dark:divide-slate-800/80">
                   {sectionItems.map((item) => (
                     <div key={item.id} className="px-2 py-1.5 space-y-1.5">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         <span className="font-mono-num font-bold text-[11px] min-w-[22px] h-[22px] rounded bg-stone-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
                           {item.seqNumber}
                         </span>
                         <span className="font-semibold text-fluid-item text-slate-900 dark:text-slate-50 truncate">
                           {item.name}
                         </span>
+                        {isInstrumentItem(item) && (
+                          <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-700 dark:text-indigo-300 shrink-0">
+                            <Music2 className="w-2.5 h-2.5 shrink-0" />
+                            <span>Instrument</span>
+                          </span>
+                        )}
                       </div>
 
                       <div className="grid grid-cols-5 gap-1">
@@ -348,6 +356,11 @@ export const PreviousCheckpointsView: React.FC<PreviousCheckpointsViewProps> = (
                             <span className="font-medium text-slate-900 dark:text-slate-100">
                               {item.name}
                             </span>
+                            {isInstrumentItem(item) && (
+                              <span className="ml-1 text-[9.5px] font-bold text-indigo-700 dark:text-indigo-300">
+                                · Instrument
+                              </span>
+                            )}
                           </td>
                           <td className="px-1.5 py-1.5 text-center font-mono-num font-bold text-amber-700 dark:text-amber-300">
                             {item.startCount}

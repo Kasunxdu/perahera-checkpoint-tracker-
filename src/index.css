@@ -74,11 +74,121 @@
   scrollbar-width: none;
 }
 
-/* Colourful Chrome Mobile Print-to-PDF Final Report styling */
+/* Opening Line-Vector Procession Splash Animations (compositor-only transform/opacity) */
+@keyframes peraheraMarch {
+  0% {
+    transform: translate3d(14%, 0, 0);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(-8%, 0, 0);
+    opacity: 1;
+  }
+}
+
+@keyframes peraheraBob {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -3px, 0);
+  }
+}
+
+@keyframes peraheraElephantWalk {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -2px, 0);
+  }
+}
+
+@keyframes peraheraFlamePulse {
+  0%, 100% {
+    opacity: 0.72;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes peraheraTitleReveal {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes peraheraProgress {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+.perahera-march-track {
+  animation: peraheraMarch 4.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.perahera-bob-1 {
+  animation: peraheraBob 0.9s ease-in-out infinite;
+}
+
+.perahera-bob-2 {
+  animation: peraheraBob 1.05s ease-in-out 0.3s infinite;
+}
+
+.perahera-bob-elephant {
+  animation: peraheraElephantWalk 1.35s ease-in-out infinite;
+}
+
+.perahera-flame {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: peraheraFlamePulse 0.75s ease-in-out infinite;
+}
+
+.perahera-title-reveal {
+  animation: peraheraTitleReveal 0.85s ease-out 0.25s both;
+}
+
+.perahera-progress-bar {
+  transform-origin: left center;
+  animation: peraheraProgress 3.8s linear forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .perahera-march-track,
+  .perahera-bob-1,
+  .perahera-bob-2,
+  .perahera-bob-elephant,
+  .perahera-flame,
+  .perahera-title-reveal,
+  .perahera-progress-bar {
+    animation: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}
+
+/* Colourful Chrome Mobile Print-to-PDF Final Report & Log Report (A4 Landscape, Large Elder-Friendly Print) */
 @media print {
   @page {
-    size: A4 portrait;
-    margin: 10mm;
+    size: A4 landscape;
+    margin: 7mm 8mm;
   }
 
   * {
@@ -90,7 +200,8 @@
   html, body {
     background: #ffffff !important;
     color: #0f172a !important;
-    font-size: 9.5pt !important;
+    font-size: 11.5pt !important;
+    line-height: 1.3 !important;
   }
 
   .no-print {
@@ -103,6 +214,7 @@
 
   .print-shell {
     max-width: 100% !important;
+    width: 100% !important;
     padding: 0 !important;
     margin: 0 !important;
   }
@@ -110,7 +222,7 @@
   .print-card {
     background: #ffffff !important;
     color: #0f172a !important;
-    border: 1px solid #cbd5e1 !important;
+    border: 1.5px solid #94a3b8 !important;
     box-shadow: none !important;
     break-inside: avoid;
   }
@@ -119,13 +231,27 @@
     break-inside: avoid;
   }
 
+  .print-page-break {
+    break-before: page;
+    page-break-before: always;
+  }
+
   table {
     border-collapse: collapse !important;
     width: 100% !important;
   }
 
+  thead {
+    display: table-header-group;
+  }
+
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
   th, td {
-    border: 1px solid #cbd5e1 !important;
-    padding: 4px 6px !important;
+    border: 1.5px solid #94a3b8 !important;
+    padding: 5px 6px !important;
   }
 }
